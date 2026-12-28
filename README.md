@@ -66,8 +66,8 @@ git clone https://github.com/Freenove/Freenove_4WD_Smart_Car_Kit_for_Raspberry_P
 
 1. **Clone this repository**
 ```bash
-git clone https://github.com/sibleyv/robot-navigation.git
-cd robot-navigation
+git clone https://github.com/sibleyv/robot-vision-navigation.git
+cd robot-vision-navigation
 ```
 
 2. **Set up virtual environment**
@@ -240,7 +240,7 @@ if 'cup' in obj_class:
 ## Project Structure
 
 ```
-robot-navigation/
+robot-vision-navigation/
 ├── robot_detector.py          # Main navigation system
 ├── ssd_mobilenet_v3.tflite   # Object detection model
 ├── coco_labels.txt            # Object class labels
