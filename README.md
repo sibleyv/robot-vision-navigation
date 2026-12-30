@@ -228,6 +228,9 @@ if 'cup' in obj_class:
 
 ## Troubleshooting
 
+**Robot drives backward when it should go forward**
+- Flip `MOTOR_DIRECTION` in `robot_motors.py` between `-1` and `1`
+
 **Program freezes at startup, or the camera doesn't turn**
 - Make sure the Load Switch (S2) is on
 - Check the distance sensor wiring: VCC-5V, Trig-TRIG, Echo-ECHO, Gnd-GND
@@ -262,6 +265,7 @@ if 'cup' in obj_class:
 ```
 robot-vision-navigation/
 ├── robot_detector.py          # Main navigation system
+├── robot_motors.py            # Motor direction setting
 ├── ssd_mobilenet_v3.tflite   # Object detection model
 ├── coco_labels.txt            # Object class labels
 ├── requirements.txt           # Python dependencies

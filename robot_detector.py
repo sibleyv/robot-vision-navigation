@@ -13,7 +13,7 @@ import sys
 sys.path.append('/home/vince/Freenove_4WD_Smart_Car_Kit_for_Raspberry_Pi/Code/Server')
 
 # Import Freenove motor/servo modules
-import motor
+import robot_motors
 import servo
 import ultrasonic
 
@@ -110,7 +110,7 @@ class RobotController:
         self.sensor = ultrasonic.Ultrasonic()
         
         # Initialize motor controller
-        self.car = motor.Ordinary_Car()
+        self.car = robot_motors.Car()
         
         # Motor calibration for FORWARD movement
         # Adjust these if pulling left/right when going forward

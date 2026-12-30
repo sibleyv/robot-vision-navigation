@@ -6,7 +6,7 @@ Fine-tune individual wheel speeds for perfect strafing
 import sys
 import time
 sys.path.append('/home/vince/Freenove_4WD_Smart_Car_Kit_for_Raspberry_Pi/Code/Server')
-import motor
+import robot_motors
 
 # WHEEL SPEED MULTIPLIERS - Adjust these for perfect strafing
 # Start with all at 1.0, then adjust based on which way it drifts
@@ -19,7 +19,7 @@ BASE_SPEED = 800
 
 class MecanumCalibrator:
     def __init__(self):
-        self.car = motor.Ordinary_Car()
+        self.car = robot_motors.Car()
         self.multipliers = [WHEEL_1_MULT, WHEEL_2_MULT, WHEEL_3_MULT, WHEEL_4_MULT]
         
         print("="*70)
