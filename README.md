@@ -14,11 +14,12 @@ Watch the robot autonomously navigate through obstacles:
 
 ### Intelligent Navigation Behaviors
 - **Dynamic Obstacle Avoidance**: Smoothly veers around objects while maintaining forward momentum
-- **Smart Strafing**: Uses mecanum wheels to strafe sideways around small obstacles (bottles, cups, plants)
+- **Smart Strafing**: Uses mecanum wheels to sidestep small obstacles and drive past them, including while following a person
 - **Adaptive Reorientation**: Full backup-and-turn maneuver for large obstacles (furniture, walls)
 - **Vision-Guided Decisions**: Scans left and right to choose the clearest path when stuck
 
 ### Advanced Detection System
+- **Floor Check**: Spots things on the floor by their texture and color, even if the model doesn't recognize them (tested with dog toys on a wood floor)
 - **Real-time Object Detection**: MobileNet SSD model detects 80+ object classes
 - **Multi-Frame Tracking**: Confirms objects across multiple frames to eliminate false positives
 - **Adaptive Confidence Thresholds**: Lower thresholds for small objects (bottles, cups) for better detection
@@ -151,29 +152,32 @@ The robot uses a hierarchical decision system:
 2. STUCK (driving, but the distance or the view isn't changing)
    └─ Wait 2.6 seconds → REORIENT
 
-3. PERSON
+3. SOMETHING ON THE FLOOR IN THE WAY (< 60cm, recognized or not)
+   └─ SIDESTEP until the way is clear, then PASS straight by it
+
+4. PERSON
    ├─ In view, farther than 45cm → FOLLOW, steering toward them
    ├─ In view, closer than 45cm → Hold still, turning in small steps to face them
    ├─ Might be a person → LOOK (hold still) for up to 1.5 seconds
    └─ Lost → Wait 2 seconds, then turn and look around for up to 15 seconds
 
-4. STOPPED (< 30cm from something)
+5. STOPPED (< 30cm from something)
    ├─ Small object → Wait 0.4 seconds → NAVIGATE_AROUND (strafe)
    ├─ Large or unknown object → Wait 1 second → REORIENT
    └─ Person seen a moment ago → Wait 3 seconds → REORIENT
 
-5. TOO CLOSE TO DRIVE PAST (< 50cm, even if the camera sees nothing)
+6. TOO CLOSE TO DRIVE PAST (< 50cm, even if the camera sees nothing)
    └─ LOOK first, then TURN in small steps until there is 65cm of room,
       or REORIENT after 10 steps
       (small objects are left for NAVIGATE_AROUND)
 
-6. OBSTACLE IN PATH AND NEARBY (about 1m or less)
+7. OBSTACLE IN PATH AND NEARBY (about 1m or less)
    └─ VEER around it
 
-7. CAT OR DOG IN VIEW
+8. CAT OR DOG IN VIEW
    └─ AVOID (back away)
 
-8. CLEAR PATH
+9. CLEAR PATH
    └─ CONTINUE forward
 ```
 
@@ -238,6 +242,11 @@ if 'cup' in obj_class:
 
 ## Troubleshooting
 
+**Sidesteps when nothing is there, or misses things on the floor**
+- Orange boxes in the video window show what the floor check sees
+- Raise `MIN_TEXTURE` in `floor_check.py` for false alarms, lower it for misses
+- Smooth objects close to the floor's color are hard for it to see
+
 **Robot drives backward when it should go forward**
 - Flip `MOTOR_DIRECTION` in `robot_motors.py` between `-1` and `1`
 
@@ -283,6 +292,7 @@ robot-vision-navigation/
 ├── robot_detector.py          # Main navigation system
 ├── robot_motors.py            # Motor direction setting and watchdog
 ├── distance_sensor.py         # Distance sensor with dropout detection
+├── floor_check.py             # Finds unrecognized things on the floor
 ├── wheel_test.py              # Finds the lowest power that turns each wheel
 ├── ssd_mobilenet_v3.tflite   # Object detection model
 ├── coco_labels.txt            # Object class labels

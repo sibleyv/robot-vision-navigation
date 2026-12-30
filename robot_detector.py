@@ -18,6 +18,7 @@ sys.path.append('/home/vince/Freenove_4WD_Smart_Car_Kit_for_Raspberry_Pi/Code/Se
 import robot_motors
 import servo
 from distance_sensor import RobotDistanceSensor
+from floor_check import FloorCheck
 
 # Distance thresholds (in cm)
 SAFE_DISTANCE = 30      # Stop
@@ -26,6 +27,7 @@ TURN_CLEAR = 65         # Keep turning until there is this much room
 VEER_DISTANCE = 100     # Ignore obstacles farther away than this
 STRAFE_CLEARANCE = 20   # Stop strafing if something is this close
 FOLLOW_DISTANCE = 45    # Stay this far from a person
+FOLLOW_RESUME = 55      # After stopping, wait for this much room to move again
 
 # Camera head tilt. Below about 90 the distance sensor picks up the floor
 # (it read 60cm no matter what was ahead); much higher misses low obstacles.
@@ -41,6 +43,16 @@ FOLLOW_MIN_SPEED = 950
 FOLLOW_MAX_SPEED = 1200
 FOLLOW_STEER = 500      # How hard to steer while driving
 FOLLOW_LOST_TIME = 0.5  # Keep going this long if detection drops out
+
+# Sidestepping things on the floor, recognized or not (see floor_check.py)
+FLOOR_DISTANCE = 60     # Sidestep things closer than this (cm)
+FLOOR_HALF_WIDTH = 16   # Half the robot's width plus some room (cm)
+FLOOR_MAX_WIDTH = 45    # Wider things are left to TURN and STOP (cm)
+PERSON_FEET = 30        # Things this close to a person's distance are their feet (cm)
+SIDESTEP_SPEED = 1200
+SIDESTEP_STEP = 0.3     # Seconds per sidestep
+MAX_SIDESTEPS = 8
+PASS_TIME = 1.5         # Then drive straight this long to get past it
 
 # Driving speeds. Off the ground, wheel_test.py measured 450-700 to start the
 # wheels turning. The floor needs more, so no wheel gets less than the minimum.
@@ -181,6 +193,7 @@ class RobotController:
         self.servo_right = 135  # Look right
         self.servo_angle = self.servo_center
         
+        self.floor = FloorCheck()
         self.reset_state()
         
         # Initialize camera
@@ -225,8 +238,14 @@ class RobotController:
         # Last nearby object, and last person followed
         self.last_detected_object = None
         self.last_detected_time = 0
+        self.floor_history = []       # Sidestepping something on the floor
+        self.sidesteps = 0
+        self.sidestep_direction = None
+        self.pass_until = 0
         self.follow_offset = 0
         self.follow_gap = 0
+        self.width_gaps = []
+        self.holding = False
         self.follow_time = None
     
     def update_detection_history(self, detections):
@@ -330,6 +349,59 @@ class RobotController:
         
         return any(large_obj in obj_name.lower() for large_obj in large_objects)
     
+    def floor_blocker(self, floor_objects, person_distance):
+        """Return the nearest thing on the floor that the robot would drive into"""
+        for thing in floor_objects:
+            if thing['wide'] or thing['right'] - thing['left'] > FLOOR_MAX_WIDTH:
+                continue
+            if thing['distance'] > FLOOR_DISTANCE:
+                continue
+            if person_distance is not None and thing['distance'] > person_distance - PERSON_FEET:
+                continue
+            if thing['left'] < FLOOR_HALF_WIDTH and thing['right'] > -FLOOR_HALF_WIDTH:
+                return thing
+        return None
+    
+    def avoid_floor_object(self, floor_objects, distance, following, now):
+        """Sidestep something on the floor, then drive past it.
+        
+        Returns a decision, or None if there is nothing to avoid.
+        """
+        person_distance = float(np.median(self.width_gaps)) if following and self.width_gaps else None
+        blocker = self.floor_blocker(floor_objects, person_distance)
+        self.floor_history = (self.floor_history + [blocker is not None])[-4:]
+        seen = sum(self.floor_history)
+        
+        if self.sidesteps == 0 and seen < 3:
+            if now < self.pass_until and distance >= SAFE_DISTANCE and not self.holding:
+                return "PASS", CRUISE_SPEED, 'object on the floor', None
+            return None
+        
+        # Hold still until the picture is steady and there are enough looks
+        if now < self.look_until or len(self.floor_history) < 4 or 0 < seen < 3:
+            return "LOOK", 0, 'object on the floor', None
+        
+        if seen == 0:
+            self.sidesteps = 0
+            self.pass_until = now + PASS_TIME
+            return "PASS", CRUISE_SPEED, 'object on the floor', None
+        
+        if blocker is None:
+            return "LOOK", 0, 'object on the floor', None
+        
+        if self.sidesteps >= MAX_SIDESTEPS:
+            print("→ Could not sidestep it - REORIENT")
+            return "REORIENT", 0, 'object on the floor', None
+        
+        if self.sidesteps == 0:
+            # Go whichever way is shorter, and stick with it
+            shift_left = FLOOR_HALF_WIDTH - blocker['left']
+            shift_right = FLOOR_HALF_WIDTH + blocker['right']
+            self.sidestep_direction = 'left' if shift_left < shift_right else 'right'
+        self.sidesteps += 1
+        self.floor_history = []
+        return "SIDESTEP", SIDESTEP_SPEED, 'object on the floor', self.sidestep_direction
+    
     def follow_speed(self, distance):
         """Slow down on the way to FOLLOW_DISTANCE, then hold there"""
         if distance <= FOLLOW_DISTANCE:
@@ -337,21 +409,24 @@ class RobotController:
         closeness = min(1.0, (distance - FOLLOW_DISTANCE) / FOLLOW_DISTANCE)
         return int(FOLLOW_MIN_SPEED + closeness * (FOLLOW_MAX_SPEED - FOLLOW_MIN_SPEED))
     
-    def decide_action(self, detections, distance, frame_shape, is_moving, now=None):
+    def decide_action(self, detections, distance, frame_shape, is_moving, now=None, floor_objects=()):
         """Decide the next action: (action, speed, object, position)
         
         For FOLLOW, position is how far the person is from the center of the
         picture, from -1 (left edge) to 1 (right edge).
         """
         now = time.monotonic() if now is None else now
-        decision = self._decide(detections, distance, frame_shape, is_moving, now)
+        decision = self._decide(detections, distance, frame_shape, is_moving, now, floor_objects)
         action, speed = decision[:2]
         self.driving = action != "STOP" and speed != 0
         # Someone walking ahead at the same pace also gives a steady distance
-        self.driving_alone = self.driving and action not in ("FOLLOW", "TURN")
+        self.driving_alone = self.driving and action not in ("FOLLOW", "TURN", "SIDESTEP")
         if action == "TURN":
             step = FACE_STEP if decision[2] == 'person' else TURN_STEP
             self.look_until = now + step + LOOK_TIME
+            self.driving = False
+        elif action == "SIDESTEP":
+            self.look_until = now + SIDESTEP_STEP + LOOK_TIME
             self.driving = False
         return decision
     
@@ -372,7 +447,7 @@ class RobotController:
         x1, _, x2, _ = obstacle['bbox']
         return 'right' if (x1 + x2) / 2 <= frame_width / 2 else 'left'
     
-    def _decide(self, detections, distance, frame_shape, is_moving, now):
+    def _decide(self, detections, distance, frame_shape, is_moving, now, floor_objects):
         frame_height, frame_width = frame_shape[:2]
         looking = now < self.look_until
         
@@ -408,7 +483,23 @@ class RobotController:
         else:
             self.stuck_since = None
         
-        # CASE 3: FOLLOW A PERSON
+        # CASE 3: SOMETHING ON THE FLOOR IN THE WAY - sidestep it
+        following = self.follow_time is not None
+        avoid = self.avoid_floor_object(floor_objects, distance, following, now)
+        if avoid:
+            if following:
+                # Don't give up on the person while going around
+                self.follow_time = now
+            self.stopped_since = None
+            return avoid
+        
+        # The distance sensor may be seeing something low beside the path
+        beside = any(abs(thing['distance'] - distance) < 20 and
+                     (person is None or not self.width_gaps or
+                      thing['distance'] < np.median(self.width_gaps) - PERSON_FEET)
+                     for thing in floor_objects if not thing['wide'])
+        
+        # CASE 4: FOLLOW A PERSON
         if person and self.is_persistent_object('person'):
             x1, _, x2, _ = person['bbox']
             offset = max(-1.0, min(1.0, (x1 + x2) / frame_width - 1))
@@ -417,8 +508,13 @@ class RobotController:
             self.stopped_since = None
             self.maybe_person_since = None
             self.turn_steps = 0
-            gap = min(distance, PERSON_WIDTH_CM / max(1, x2 - x1))
-            speed = self.follow_speed(gap)
+            # The width jumps around between frames, so use the middle of the last few
+            self.width_gaps = (self.width_gaps + [PERSON_WIDTH_CM / max(1, x2 - x1)])[-7:]
+            gap = float(np.median(self.width_gaps))
+            if not beside or distance < SAFE_DISTANCE:
+                gap = min(gap, distance)
+            self.holding = gap <= (FOLLOW_RESUME if self.holding else FOLLOW_DISTANCE)
+            speed = 0 if self.holding else self.follow_speed(gap)
             self.follow_gap = gap
             
             if gap < FACE_DISTANCE and abs(offset) > 0.35:
@@ -440,7 +536,10 @@ class RobotController:
         # Lost them: wait a moment, then look around instead of driving off
         if self.follow_time is not None:
             lost_for = now - self.follow_time
-            speed = self.follow_speed(min(distance, self.follow_gap))
+            if lost_for > PERSON_LOST_TIME:
+                self.holding = False
+                self.width_gaps = []
+            speed = 0 if self.holding else self.follow_speed(min(distance, self.follow_gap))
             if speed and lost_for < FOLLOW_LOST_TIME:
                 return "FOLLOW", speed, 'person', self.follow_offset
             if lost_for < PERSON_LOST_TIME or (looking and lost_for < SEARCH_TIME):
@@ -451,7 +550,7 @@ class RobotController:
             print("→ Person not found - exploring")
             self.follow_time = None
         
-        # CASE 4: STOPPED (something closer than SAFE_DISTANCE)
+        # CASE 5: STOPPED (something closer than SAFE_DISTANCE)
         if distance < SAFE_DISTANCE:
             if self.stopped_since is None:
                 self.stopped_since = now
@@ -470,7 +569,7 @@ class RobotController:
         
         self.stopped_since = None
         
-        # CASE 5: TOO CLOSE TO DRIVE PAST - turn on the spot until there is room.
+        # CASE 6: TOO CLOSE TO DRIVE PAST - turn on the spot until there is room.
         # Trust the distance sensor here: the camera often loses nearby objects.
         # Small objects are left to NAVIGATE_AROUND.
         seen = self.last_detected_object
@@ -493,16 +592,16 @@ class RobotController:
             self.turn_steps += 1
             return "TURN", TURN_SPEED, seen, self.turn_direction
         
-        # CASE 6: OBSTACLE NEARBY - veer around it
+        # CASE 7: OBSTACLE NEARBY - veer around it
         if obstacle and self.is_persistent_object(obstacle['class']):
             return "VEER", VEER_SPEED, obstacle['class'], self.away_from(obstacle, frame_width)
         
-        # CASE 7: PETS - back away
+        # CASE 8: PETS - back away
         for detection in detections:
             if detection['class'] in ('cat', 'dog'):
                 return "AVOID", -BACKUP_SPEED, detection['class'], None
         
-        # CASE 8: CLEAR PATH
+        # CASE 9: CLEAR PATH
         return "CONTINUE", CRUISE_SPEED, None, None
 
     def move_servo_gradually(self, target_angle, step_size=15, step_delay=0.08):
@@ -674,7 +773,7 @@ class RobotController:
     def execute_action(self, action, speed, position=None, detected_object=None, distance=None):
         """Execute the decided action with wheel calibration"""
         # Near things, drive in short bursts. The wheels can't turn any slower.
-        if (action in ("CONTINUE", "VEER", "FOLLOW") and speed and distance is not None
+        if (action in ("CONTINUE", "VEER", "FOLLOW", "PASS") and speed and distance is not None
                 and distance < SLOW_DISTANCE
                 and time.monotonic() % (BURST_ON + BURST_OFF) > BURST_ON):
             self.car.set_motor_model(0, 0, 0, 0)
@@ -693,6 +792,9 @@ class RobotController:
         elif action == "TURN":
             self.turn(position, FACE_STEP if detected_object == 'person' else TURN_STEP)
         
+        elif action == "SIDESTEP":
+            self.move_for(SIDESTEP_STEP, self.strafe, -speed if position == "left" else speed)
+        
         elif action == "FOLLOW":
             offset = position or 0
             if speed:
@@ -703,7 +805,7 @@ class RobotController:
             else:
                 self.car.set_motor_model(0, 0, 0, 0)
         
-        else:  # AVOID, CONTINUE
+        else:  # AVOID, CONTINUE, PASS
             self.drive(speed, speed)
 
     def draw_detections(self, frame, detections):
@@ -737,11 +839,13 @@ class RobotController:
                 detections = self.detector.detect(frame)
                 frames += 1
                 person_frames += self.find_person(detections, frame.shape[0]) is not None
+                floor_objects = self.floor.find(frame)
                 is_moving = self.detect_motion(frame)
                 distance = self.sensor.get_distance()
                 
                 action, speed, detected_object, position = self.decide_action(
-                    detections, distance, frame.shape, is_moving
+                    detections, distance, frame.shape, is_moving,
+                    floor_objects=floor_objects
                 )
                 
                 # Execute action
@@ -758,7 +862,7 @@ class RobotController:
                 shown = "unknown" if distance is None else f"{distance:.1f}cm"
                 status = (action, detected_object, speed != 0)
                 if status != last_status:
-                    where = f", going {position}" if action in ("VEER", "TURN") else ""
+                    where = f", going {position}" if action in ("VEER", "TURN", "SIDESTEP") else ""
                     holding = " (holding distance)" if action == "FOLLOW" and not speed else ""
                     print(f"{action}{holding}: {detected_object or 'nothing detected'}"
                           f"{where} - Distance: {shown}")
@@ -766,6 +870,9 @@ class RobotController:
                 
                 # Draw detections
                 display_frame = self.draw_detections(frame.copy(), detections)
+                for thing in floor_objects:
+                    x1, y1, x2, y2 = thing['box']
+                    cv2.rectangle(display_frame, (x1, y1), (x2, y2), (0, 140, 255), 2)
                 
                 cv2.putText(display_frame, f"Distance: {shown}", 
                            (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
