@@ -6,6 +6,8 @@ Combines MobileNet SSD object detection with ultrasound distance sensing
 import cv2
 import numpy as np
 from picamera2 import Picamera2
+from libcamera import controls
+import signal
 import time
 
 # Add Freenove code to path and import their modules
@@ -15,11 +17,59 @@ sys.path.append('/home/vince/Freenove_4WD_Smart_Car_Kit_for_Raspberry_Pi/Code/Se
 # Import Freenove motor/servo modules
 import robot_motors
 import servo
-import ultrasonic
+from distance_sensor import RobotDistanceSensor
 
 # Distance thresholds (in cm)
-SAFE_DISTANCE = 30
-WARNING_DISTANCE = 50
+SAFE_DISTANCE = 30      # Stop
+TURN_DISTANCE = 50      # Turn away on the spot, even if the camera sees nothing
+TURN_CLEAR = 65         # Keep turning until there is this much room
+VEER_DISTANCE = 100     # Ignore obstacles farther away than this
+STRAFE_CLEARANCE = 20   # Stop strafing if something is this close
+FOLLOW_DISTANCE = 45    # Stay this far from a person
+
+# Camera head tilt. Below about 90 the distance sensor picks up the floor
+# (it read 60cm no matter what was ahead); much higher misses low obstacles.
+HEAD_TILT = 90
+
+# Following a person
+PERSON_CONFIDENCE = 0.4
+PERSON_WIDTH_CM = 23000  # Distance in cm = this / width in the picture (measured
+                         # at 2, 3 and 5 feet; the sensor can miss loose clothing)
+FACE_DISTANCE = 90       # Closer than this, turn to face them before driving
+PERSON_FLOOR_LINE = 0.5  # People reach below this part of the picture; posters don't
+FOLLOW_MIN_SPEED = 950
+FOLLOW_MAX_SPEED = 1200
+FOLLOW_STEER = 500      # How hard to steer while driving
+FOLLOW_LOST_TIME = 0.5  # Keep going this long if detection drops out
+
+# Driving speeds. Off the ground, wheel_test.py measured 450-700 to start the
+# wheels turning. The floor needs more, so no wheel gets less than the minimum.
+MIN_WHEEL_SPEED = 850
+CRUISE_SPEED = 1000
+BACKUP_SPEED = 1000
+VEER_SPEED = 1500        # Outer wheels
+VEER_INNER_SPEED = 850  # Inner wheels
+TURN_SPEED = 1500       # Turning on the spot
+SLOW_DISTANCE = 120     # Closer than this (cm), drive in short bursts to go slower
+BURST_ON = 0.15         # Seconds driving, then seconds stopped, in each burst
+BURST_OFF = 0.12
+
+# Timing (in seconds)
+MOTOR_WATCHDOG = 0.7    # Stop the wheels if the program hangs this long
+SMALL_WAIT = 0.4        # Wait before going around a small object
+LARGE_WAIT = 1.0        # Wait before turning away from a large object
+PERSON_WAIT = 3.0       # Wait for a person to move before turning away
+STUCK_TIME = 2.6        # Driving without the view or the distance changing
+STUCK_DISTANCE = 3      # Distance changes smaller than this (cm) don't count
+TURN_STEP = 0.2         # Turn this long, then stop and look
+FACE_STEP = 0.12        # Smaller step, to face a person
+LOOK_TIME = 0.5         # Time to look after each step (moving blurs the picture)
+MAX_TURN_STEPS = 10     # Turning this many steps without finding room means stuck
+MAYBE_PERSON_TIME = 1.5 # Longest wait to confirm a possible person
+SEARCH_TIME = 15.0      # Look around this long for a person who disappeared
+PERSON_LOST_TIME = 2.0  # Hold still this long if a nearby person drops out
+MEMORY_TIME = 2.0       # How long to remember an object that left the view
+MOTION_INTERVAL = 0.13  # Time between frames compared for motion
 
 class ObjectDetector:
     def __init__(self, model_path='ssd_mobilenet_v3.tflite', 
@@ -34,7 +84,7 @@ class ObjectDetector:
                 import tensorflow.lite as tflite
         
         # Load TFLite model
-        self.interpreter = tflite.Interpreter(model_path=model_path)
+        self.interpreter = tflite.Interpreter(model_path=model_path, num_threads=4)
         self.interpreter.allocate_tensors()
         
         # Get input and output details
@@ -64,7 +114,7 @@ class ObjectDetector:
         
         # Small objects that are hard to detect - use lower confidence threshold
         small_objects = ['bottle', 'cup', 'bowl', 'vase', 'sports ball', 
-                        'frisbee', 'toy', 'cone', 'fire hydrant']
+                        'frisbee', 'fire hydrant']
         
         # Filter by confidence
         detections = []
@@ -84,6 +134,8 @@ class ObjectDetector:
             # Adaptive confidence threshold
             is_small = any(small_obj in class_label.lower() for small_obj in small_objects)
             threshold = 0.35 if is_small else confidence_threshold
+            if class_label == 'person':
+                threshold = PERSON_CONFIDENCE
             
             if scores[i] > threshold:
                 # Convert normalized coordinates to pixel coordinates
@@ -107,14 +159,17 @@ class RobotController:
     def __init__(self):
         """Initialize robot with detector and sensor"""
         self.detector = ObjectDetector()
-        self.sensor = ultrasonic.Ultrasonic()
+        self.sensor = RobotDistanceSensor()
+        if not self.sensor.wait_until_ready():
+            raise SystemExit("No reading from the distance sensor. Check that the "
+                             "Load Switch (S2) is on, then check the sensor's wiring.")
         
         # Initialize motor controller
-        self.car = robot_motors.Car()
+        self.car = robot_motors.Car(watchdog=MOTOR_WATCHDOG)
         
         # Motor calibration for FORWARD movement
         # Adjust these if pulling left/right when going forward
-        self.forward_mults = [1.0, 1.5, 1.0, 1.0]  # [FL, RL, FR, RR]
+        self.forward_mults = [1.1, 1.05, 1.0, 0.9]  # [FL, RL, FR, RR]
         
         # Motor calibration for STRAFING (from your calibration)
         self.strafe_mults = [1.05, 0.5, 1.05, 1.0]  # [FL, RL, FR, RR]
@@ -124,25 +179,9 @@ class RobotController:
         self.servo_center = 90  # Center position
         self.servo_left = 45    # Look left
         self.servo_right = 135  # Look right
+        self.servo_angle = self.servo_center
         
-        # Track stuck state
-        self.stopped_counter = 0
-        self.slow_counter = 0
-        self.max_stopped_time = 8  # Reduced - trigger actions faster
-        self.max_slow_time = 50
-        
-        # Multi-frame tracking for object persistence
-        self.detection_history = []
-        self.history_length = 3
-        
-        # Motion detection for stuck detection
-        self.previous_frame = None
-        self.motion_threshold = 300
-        self.stuck_counter = 0
-        self.max_stuck_time = 20
-        
-        # Remember last detected object
-        self.last_detected_object = None
+        self.reset_state()
         
         # Initialize camera
         self.camera = Picamera2()
@@ -150,11 +189,45 @@ class RobotController:
             main={"size": (640, 480), "format": "RGB888"}
         )
         self.camera.configure(config)
+        # Short exposures keep the picture sharp while moving
+        self.camera.set_controls({"AeExposureMode": controls.AeExposureModeEnum.Short})
         self.camera.start()
         time.sleep(2)
         
         # Set servo to center position
         self.servo.set_servo_pwm('0', self.servo_center)
+        self.servo.set_servo_pwm('1', HEAD_TILT)
+        time.sleep(0.5)
+    
+    def reset_state(self):
+        """Forget timers and remembered objects, e.g. after a maneuver"""
+        self.stopped_since = None
+        self.stuck_since = None
+        self.driving = False
+        self.driving_alone = False
+        self.distance_anchor = None   # Distance when it last changed
+        self.distance_anchor_time = 0
+        self.turn_steps = 0           # 0 = not turning away from anything
+        self.turn_direction = None
+        self.look_until = 0
+        self.maybe_person_since = None
+        
+        # Multi-frame tracking for object persistence
+        self.detection_history = []
+        self.history_length = 5
+        
+        # Motion detection for stuck detection
+        self.previous_frame = None
+        self.previous_frame_time = 0
+        self.was_moving = True
+        self.motion_threshold = 300
+        
+        # Last nearby object, and last person followed
+        self.last_detected_object = None
+        self.last_detected_time = 0
+        self.follow_offset = 0
+        self.follow_gap = 0
+        self.follow_time = None
     
     def update_detection_history(self, detections):
         """Update the detection history buffer"""
@@ -174,58 +247,77 @@ class RobotController:
     
     def is_persistent_object(self, object_class):
         """Check if an object has been detected consistently across frames"""
-        if len(self.detection_history) < 2:
-            return True
-        recent_count = self.count_recent_detections(object_class)
-        return recent_count >= 2
-    
-    def detect_motion(self, current_frame):
+        needed = min(3, len(self.detection_history))
+        return self.count_recent_detections(object_class) >= needed
+
+    def detect_motion(self, current_frame, now=None):
         """Detect if the robot is actually moving by comparing frames"""
+        now = time.monotonic() if now is None else now
+        
+        # Frames too close together look alike even when moving
+        if self.previous_frame is not None and now - self.previous_frame_time < MOTION_INTERVAL:
+            return self.was_moving
+        
         gray_current = cv2.cvtColor(current_frame, cv2.COLOR_BGR2GRAY)
         
-        if self.previous_frame is None:
-            self.previous_frame = gray_current
-            return True
-        
-        frame_diff = cv2.absdiff(self.previous_frame, gray_current)
-        motion_pixels = np.sum(frame_diff > 30)
+        if self.previous_frame is not None:
+            frame_diff = cv2.absdiff(self.previous_frame, gray_current)
+            self.was_moving = bool(np.sum(frame_diff > 30) > self.motion_threshold)
         
         self.previous_frame = gray_current
+        self.previous_frame_time = now
+        return self.was_moving
+
+    def find_person(self, detections, frame_height):
+        """Return the largest (usually nearest) person standing on the floor"""
+        def area(detection):
+            x1, y1, x2, y2 = detection['bbox']
+            return (x2 - x1) * (y2 - y1)
         
-        return motion_pixels > self.motion_threshold
+        people = [d for d in detections if d['class'] == 'person'
+                  and d['bbox'][3] > frame_height * PERSON_FLOOR_LINE]
+        return max(people, key=area) if people else None
+
+    def is_close(self, bbox, distance, frame_height, frame_width):
+        """Estimate whether an object is near enough to matter"""
+        x1, y1, x2, y2 = bbox
+        near_bottom = y2 > frame_height * 0.85
+        
+        # Low objects can sit under the distance sensor's beam
+        if near_bottom and y1 > frame_height * 0.5:
+            return True
+        
+        # Straight ahead: the distance sensor can measure it
+        if x1 < frame_width / 2 < x2:
+            return distance < VEER_DISTANCE
+        
+        # Off to the side: nearer objects reach lower in the picture
+        return near_bottom
     
-    def get_object_position_in_frame(self, detection, frame_width):
-        """Determine if object is on left, center, or right of frame"""
-        bbox = detection['bbox']
-        obj_center_x = (bbox[0] + bbox[2]) / 2
-        
-        left_boundary = frame_width * 0.33
-        right_boundary = frame_width * 0.67
-        
-        if obj_center_x < left_boundary:
-            return "left"
-        elif obj_center_x > right_boundary:
-            return "right"
-        else:
-            return "center"
-    
-    def is_object_in_path(self, detections, frame_height, frame_width):
-        """Check if any object is in the robot's path"""
-        path_top = frame_height * 0.5
-        path_left = frame_width * 0.2
-        path_right = frame_width * 0.8
-        
+    def find_obstacle(self, detections, distance, frame_height, frame_width, person=None):
+        """Return the first nearby object in the robot's path"""
         for detection in detections:
-            bbox = detection['bbox']
-            obj_center_x = (bbox[0] + bbox[2]) / 2
-            obj_bottom_y = bbox[3]
+            if detection is person:
+                continue
             
-            if (obj_bottom_y > path_top and 
-                path_left < obj_center_x < path_right):
-                return True, detection['class']
+            x1, y1, x2, y2 = detection['bbox']
+            center_x = (x1 + x2) / 2
+            center_y = (y1 + y2) / 2
+            
+            # Skip things the person is wearing or carrying
+            if person:
+                px1, py1, px2, py2 = person['bbox']
+                if px1 <= center_x <= px2 and py1 <= center_y <= py2:
+                    continue
+            
+            in_path = (y2 > frame_height * 0.5 and
+                       frame_width * 0.2 < center_x < frame_width * 0.8)
+            
+            if in_path and self.is_close(detection['bbox'], distance, frame_height, frame_width):
+                return detection
         
-        return False, None
-    
+        return None
+
     def is_large_object(self, obj_name):
         """Check if object is large (furniture/walls) vs small (navigable)"""
         if not obj_name:
@@ -238,128 +330,239 @@ class RobotController:
         
         return any(large_obj in obj_name.lower() for large_obj in large_objects)
     
-    def decide_action(self, detections, distance, frame_shape, is_moving):
-        """Decide robot action - SIMPLIFIED LOGIC"""
+    def follow_speed(self, distance):
+        """Slow down on the way to FOLLOW_DISTANCE, then hold there"""
+        if distance <= FOLLOW_DISTANCE:
+            return 0
+        closeness = min(1.0, (distance - FOLLOW_DISTANCE) / FOLLOW_DISTANCE)
+        return int(FOLLOW_MIN_SPEED + closeness * (FOLLOW_MAX_SPEED - FOLLOW_MIN_SPEED))
+    
+    def decide_action(self, detections, distance, frame_shape, is_moving, now=None):
+        """Decide the next action: (action, speed, object, position)
+        
+        For FOLLOW, position is how far the person is from the center of the
+        picture, from -1 (left edge) to 1 (right edge).
+        """
+        now = time.monotonic() if now is None else now
+        decision = self._decide(detections, distance, frame_shape, is_moving, now)
+        action, speed = decision[:2]
+        self.driving = action != "STOP" and speed != 0
+        # Someone walking ahead at the same pace also gives a steady distance
+        self.driving_alone = self.driving and action not in ("FOLLOW", "TURN")
+        if action == "TURN":
+            step = FACE_STEP if decision[2] == 'person' else TURN_STEP
+            self.look_until = now + step + LOOK_TIME
+            self.driving = False
+        return decision
+    
+    def distance_is_stuck(self, distance, now):
+        """Driving, but the distance to what's ahead stays the same"""
+        out_of_range = distance > 250
+        if (not self.driving_alone or out_of_range or self.distance_anchor is None
+                or abs(distance - self.distance_anchor) > STUCK_DISTANCE):
+            self.distance_anchor = distance
+            self.distance_anchor_time = now
+            return False
+        return now - self.distance_anchor_time > STUCK_TIME
+    
+    def away_from(self, obstacle, frame_width):
+        """Pick the side with more room, given where the obstacle is"""
+        if obstacle is None:
+            return 'right'
+        x1, _, x2, _ = obstacle['bbox']
+        return 'right' if (x1 + x2) / 2 <= frame_width / 2 else 'left'
+    
+    def _decide(self, detections, distance, frame_shape, is_moving, now):
         frame_height, frame_width = frame_shape[:2]
+        looking = now < self.look_until
         
+        # CASE 1: NO DISTANCE READING - never drive without it
+        if distance is None:
+            self.stuck_since = None
+            return "STOP", 0, "no distance reading", None
+        
+        person = self.find_person(detections, frame_height)
+        # Drop posters and other "people" who aren't on the floor
+        detections = [d for d in detections if d['class'] != 'person'] + ([person] if person else [])
         self.update_detection_history(detections)
+        obstacle = self.find_obstacle(detections, distance, frame_height, frame_width, person)
         
-        # Find what's in our path
-        object_in_path, object_class = self.is_object_in_path(detections, frame_height, frame_width)
+        nearby = obstacle or (person if distance < VEER_DISTANCE else None)
+        if nearby:
+            self.last_detected_object = nearby['class']
+            self.last_detected_time = now
+        elif now - self.last_detected_time > MEMORY_TIME:
+            self.last_detected_object = None
         
-        # Remember any object we detect
-        if object_class:
-            self.last_detected_object = object_class
+        # CASE 2: STUCK (driving, but the distance or the view isn't changing)
+        if self.distance_is_stuck(distance, now):
+            print(f"→ Distance stuck at {distance:.1f}cm - REORIENT")
+            return "REORIENT", 0, None, None
         
-        # CASE 1: STOPPED (distance < 30cm)
-        if distance < SAFE_DISTANCE:
-            self.stopped_counter += 1
-            self.slow_counter = 0
-            self.stuck_counter = 0
-            
-            # Determine what we're stopped against
-            stopped_object = object_class if object_class else self.last_detected_object
-            
-            print(f"[DEBUG] Stopped. Object: {stopped_object}, Counter: {self.stopped_counter}")
-            
-            # If we know what we're stopped against
-            if stopped_object:
-                if self.is_large_object(stopped_object):
-                    # Large object - wait then reorient
-                    if self.stopped_counter > self.max_stopped_time:
-                        print(f"→ Large object '{stopped_object}' - REORIENT")
-                        return "REORIENT", 0, None, None
-                else:
-                    # Small/medium object - navigate around after brief wait
-                    if self.stopped_counter > 2:
-                        print(f"→ Small object '{stopped_object}' - NAVIGATE_AROUND")
-                        return "NAVIGATE_AROUND", 0, stopped_object, None
-            else:
-                # Don't know what it is - assume wall after longer wait
-                if self.stopped_counter > self.max_stopped_time:
-                    print("→ Unknown obstacle - REORIENT")
-                    return "REORIENT", 0, None, None
-            
-            return "STOP", 0, None, None
-        
-        # CASE 2: STUCK (not moving even though motors running)
-        if not is_moving:
-            self.stuck_counter += 1
-            if self.stuck_counter > self.max_stuck_time:
-                print(f"→ Motion stuck ({self.stuck_counter} frames) - REORIENT")
-                self.stuck_counter = 0
+        if self.driving and not is_moving:
+            if self.stuck_since is None:
+                self.stuck_since = now
+            elif now - self.stuck_since > STUCK_TIME:
+                print("→ Motion stuck - REORIENT")
                 return "REORIENT", 0, None, None
         else:
-            self.stuck_counter = 0
+            self.stuck_since = None
         
-        # CASE 3: OBJECT IN PATH (but not stopped yet)
-        if object_in_path:
-            path_obstacle = None
-            obstacle_position = None
+        # CASE 3: FOLLOW A PERSON
+        if person and self.is_persistent_object('person'):
+            x1, _, x2, _ = person['bbox']
+            offset = max(-1.0, min(1.0, (x1 + x2) / frame_width - 1))
+            self.follow_offset = offset
+            self.follow_time = now
+            self.stopped_since = None
+            self.maybe_person_since = None
+            self.turn_steps = 0
+            gap = min(distance, PERSON_WIDTH_CM / max(1, x2 - x1))
+            speed = self.follow_speed(gap)
+            self.follow_gap = gap
             
-            for detection in detections:
-                bbox = detection['bbox']
-                obj_center_x = (bbox[0] + bbox[2]) / 2
-                obj_bottom_y = bbox[3]
-                
-                path_top = frame_height * 0.5
-                path_left = frame_width * 0.2
-                path_right = frame_width * 0.8
-                
-                if (obj_bottom_y > path_top and path_left < obj_center_x < path_right):
-                    if self.is_persistent_object(detection['class']):
-                        path_obstacle = detection
-                        obstacle_position = self.get_object_position_in_frame(detection, frame_width)
-                        break
+            if gap < FACE_DISTANCE and abs(offset) > 0.35:
+                # Nearby but off to the side: turn a little, never drive past them
+                if looking:
+                    return "LOOK", 0, 'person', None
+                return "TURN", TURN_SPEED, 'person', 'right' if offset > 0 else 'left'
+            return "FOLLOW", speed, 'person', offset
+        
+        # Might be a person: hold still for a moment to make sure
+        if person:
+            if self.maybe_person_since is None:
+                self.maybe_person_since = now
+            if now - self.maybe_person_since < MAYBE_PERSON_TIME:
+                return "LOOK", 0, 'maybe a person', None
+        elif self.count_recent_detections('person') == 0:
+            self.maybe_person_since = None
+        
+        # Lost them: wait a moment, then look around instead of driving off
+        if self.follow_time is not None:
+            lost_for = now - self.follow_time
+            speed = self.follow_speed(min(distance, self.follow_gap))
+            if speed and lost_for < FOLLOW_LOST_TIME:
+                return "FOLLOW", speed, 'person', self.follow_offset
+            if lost_for < PERSON_LOST_TIME or (looking and lost_for < SEARCH_TIME):
+                return "LOOK", 0, 'lost the person', None
+            if lost_for < SEARCH_TIME:
+                # Search toward the side where they were last seen
+                return "TURN", TURN_SPEED, 'lost the person', 'left' if self.follow_offset < 0 else 'right'
+            print("→ Person not found - exploring")
+            self.follow_time = None
+        
+        # CASE 4: STOPPED (something closer than SAFE_DISTANCE)
+        if distance < SAFE_DISTANCE:
+            if self.stopped_since is None:
+                self.stopped_since = now
+            waited = now - self.stopped_since
+            stopped_object = self.last_detected_object
             
-            if path_obstacle:
-                obj_class = path_obstacle['class']
-                self.stopped_counter = 0
-                self.slow_counter += 1
-                
-                # If veering for too long and not moving, navigate around
-                if self.slow_counter > self.max_slow_time and not is_moving:
-                    print(f"→ Stuck veering around '{obj_class}' - NAVIGATE_AROUND")
-                    return "NAVIGATE_AROUND", 0, obj_class, None
-                
-                # Otherwise veer
-                if distance < WARNING_DISTANCE:
-                    return "VEER", 350, obj_class, obstacle_position
-                else:
-                    return "VEER", 450, obj_class, obstacle_position
+            if stopped_object and not self.is_large_object(stopped_object):
+                if waited > SMALL_WAIT:
+                    print(f"→ Small object '{stopped_object}' - NAVIGATE_AROUND")
+                    return "NAVIGATE_AROUND", 0, stopped_object, None
+            elif waited > (PERSON_WAIT if stopped_object == 'person' else LARGE_WAIT):
+                print(f"→ {stopped_object or 'Unknown obstacle'} - REORIENT")
+                return "REORIENT", 0, stopped_object, None
+            
+            return "STOP", 0, stopped_object, None
         
-        # CASE 4: SPECIAL BEHAVIORS (person, pets)
-        self.stopped_counter = 0
-        self.slow_counter = 0
+        self.stopped_since = None
         
+        # CASE 5: TOO CLOSE TO DRIVE PAST - turn on the spot until there is room.
+        # Trust the distance sensor here: the camera often loses nearby objects.
+        # Small objects are left to NAVIGATE_AROUND.
+        seen = self.last_detected_object
+        small_ahead = seen is not None and not self.is_large_object(seen)
+        if self.turn_steps and distance >= TURN_CLEAR and not looking:
+            self.turn_steps = 0
+        
+        if self.turn_steps or (distance < TURN_DISTANCE and not small_ahead):
+            if self.turn_steps == 0:
+                # Look first: this could be a person
+                self.turn_steps = 1
+                self.turn_direction = self.away_from(obstacle, frame_width)
+                self.look_until = now + LOOK_TIME
+                looking = True
+            if looking:
+                return "LOOK", 0, seen, None
+            if self.turn_steps > MAX_TURN_STEPS:
+                print("→ No room found by turning - REORIENT")
+                return "REORIENT", 0, seen, None
+            self.turn_steps += 1
+            return "TURN", TURN_SPEED, seen, self.turn_direction
+        
+        # CASE 6: OBSTACLE NEARBY - veer around it
+        if obstacle and self.is_persistent_object(obstacle['class']):
+            return "VEER", VEER_SPEED, obstacle['class'], self.away_from(obstacle, frame_width)
+        
+        # CASE 7: PETS - back away
         for detection in detections:
-            obj_class = detection['class'].lower()
-            
-            if 'person' in obj_class:
-                return "FOLLOW", 800, detection['class'], None
-            
-            if 'cat' in obj_class or 'dog' in obj_class:
-                return "AVOID", -400, detection['class'], None
+            if detection['class'] in ('cat', 'dog'):
+                return "AVOID", -BACKUP_SPEED, detection['class'], None
         
-        # CASE 5: CLEAR PATH
-        return "CONTINUE", 600, None, None
-    
+        # CASE 8: CLEAR PATH
+        return "CONTINUE", CRUISE_SPEED, None, None
+
     def move_servo_gradually(self, target_angle, step_size=15, step_delay=0.08):
-        """Move servo gradually to target angle"""
-        current_angle = self.servo_center
+        """Move servo gradually from where it is to the target angle"""
+        step = step_size if target_angle > self.servo_angle else -step_size
         
-        if target_angle < current_angle:
-            angles = range(current_angle, target_angle - 1, -step_size)
-        else:
-            angles = range(current_angle, target_angle + 1, step_size)
-        
-        for angle in angles:
+        for angle in range(self.servo_angle, target_angle, step):
             self.servo.set_servo_pwm('0', angle)
             time.sleep(step_delay)
         
         self.servo.set_servo_pwm('0', target_angle)
+        self.servo_angle = target_angle
         time.sleep(step_delay)
     
+    def set_wheels(self, fl, rl, fr, rr):
+        """Send wheel speeds, raising any that are too weak to turn a wheel"""
+        def enough(speed):
+            if speed == 0:
+                return 0
+            return int(max(MIN_WHEEL_SPEED, abs(speed)) * (1 if speed > 0 else -1))
+        
+        self.car.set_motor_model(enough(fl), enough(rl), enough(fr), enough(rr))
+    
+    def drive(self, left, right):
+        """Drive with forward calibration applied"""
+        fl, rl, fr, rr = self.forward_mults
+        self.set_wheels(left * fl, left * rl, right * fr, right * rr)
+    
+    def strafe(self, speed):
+        """Strafe with strafe calibration applied (positive = right)"""
+        fl, rl, fr, rr = self.strafe_mults
+        self.set_wheels(speed * fl, -speed * rl, -speed * fr, speed * rr)
+    
+    def move_for(self, duration, move, *speeds, clearance=None):
+        """Move for a set time while watching the distance sensor.
+        
+        Stops early and returns False if the sensor stops answering, or if it
+        sees something closer than clearance.
+        """
+        end = time.monotonic() + duration
+        try:
+            while time.monotonic() < end:
+                distance = self.sensor.get_distance()
+                if distance is None:
+                    print("→ No distance reading - stopping")
+                    return False
+                if clearance is not None and distance < clearance:
+                    print(f"→ Blocked at {distance:.1f}cm - stopping early")
+                    return False
+                move(*speeds)
+                time.sleep(0.05)
+            return True
+        finally:
+            self.car.set_motor_model(0, 0, 0, 0)
+    
+    def turn(self, direction, duration=0.6):
+        """Turn on the spot (no calibration needed for rotation)"""
+        speed = -TURN_SPEED if direction == 'left' else TURN_SPEED
+        return self.move_for(duration, self.car.set_motor_model, speed, speed, -speed, -speed)
+
     def scan_for_best_direction(self):
         """Scan left and right to find the clearest path"""
         print("Scanning for best escape direction...")
@@ -376,7 +579,7 @@ class RobotController:
             time.sleep(0.1)
         
         detections_left = self.detector.detect(frame_left)
-        distance_left = self.sensor.get_distance()
+        distance_left = self.sensor.get_distance() or 0  # No reading = blocked
         
         obstacles_left = len(detections_left)
         score_left = distance_left - (obstacles_left * 20)
@@ -397,7 +600,7 @@ class RobotController:
             time.sleep(0.1)
         
         detections_right = self.detector.detect(frame_right)
-        distance_right = self.sensor.get_distance()
+        distance_right = self.sensor.get_distance() or 0
         
         obstacles_right = len(detections_right)
         score_right = distance_right - (obstacles_right * 20)
@@ -422,57 +625,36 @@ class RobotController:
         print(f"║ NAVIGATING AROUND: {obstacle_name or 'obstacle':^17} ║")
         print(f"╚══════════════════════════════════════╝")
         
-        # Step 1: Back up (with calibration)
-        print("→ Backing up...")
-        fl = int(-700 * self.forward_mults[0])
-        rl = int(-700 * self.forward_mults[1])
-        fr = int(-700 * self.forward_mults[2])
-        rr = int(-700 * self.forward_mults[3])
-        self.car.set_motor_model(fl, rl, fr, rr)
-        time.sleep(0.6)
-        
-        self.car.set_motor_model(0, 0, 0, 0)
-        time.sleep(0.2)
-        
-        # Step 2: Scan for best direction
-        best_direction = self.scan_for_best_direction()
-        
-        # Step 3: STRAFE sideways (with strafe calibration)
-        if best_direction == 'left':
-            print("→ STRAFING LEFT...")
-            fl = int(-1200 * self.strafe_mults[0])
-            rl = int(1200 * self.strafe_mults[1])
-            fr = int(1200 * self.strafe_mults[2])
-            rr = int(-1200 * self.strafe_mults[3])
-            self.car.set_motor_model(fl, rl, fr, rr)
-            time.sleep(0.8)
-        else:
-            print("→ STRAFING RIGHT...")
-            fl = int(1200 * self.strafe_mults[0])
-            rl = int(-1200 * self.strafe_mults[1])
-            fr = int(-1200 * self.strafe_mults[2])
-            rr = int(1200 * self.strafe_mults[3])
-            self.car.set_motor_model(fl, rl, fr, rr)
-            time.sleep(0.8)
-        
-        # Step 4: Move forward (with calibration)
-        print("→ Moving forward...")
-        fl = int(900 * self.forward_mults[0])
-        rl = int(900 * self.forward_mults[1])
-        fr = int(900 * self.forward_mults[2])
-        rr = int(900 * self.forward_mults[3])
-        self.car.set_motor_model(fl, rl, fr, rr)
-        time.sleep(0.6)
-        
-        self.car.set_motor_model(0, 0, 0, 0)
-        time.sleep(0.1)
-        
-        # Reset counters
-        self.stopped_counter = 0
-        self.slow_counter = 0
-        self.stuck_counter = 0
-        
-        print("✓ Navigation complete!\n")
+        try:
+            # Step 1: Back up (there is no rear sensor, so keep this short)
+            print("→ Backing up...")
+            if not self.move_for(0.6, self.drive, -BACKUP_SPEED, -BACKUP_SPEED):
+                return
+            time.sleep(0.2)
+            
+            # Step 2: Scan for best direction
+            best_direction = self.scan_for_best_direction()
+            
+            # Step 3: Strafe, with the sensor turned toward that side
+            print(f"→ STRAFING {best_direction.upper()}...")
+            left = best_direction == 'left'
+            self.move_servo_gradually(self.servo_left if left else self.servo_right)
+            time.sleep(0.4)
+            clear = self.move_for(0.8, self.strafe, -1200 if left else 1200,
+                                  clearance=STRAFE_CLEARANCE)
+            self.move_servo_gradually(self.servo_center)
+            time.sleep(0.4)
+            
+            if not clear:
+                self.turn('right' if left else 'left')
+                return
+            
+            # Step 4: Move forward
+            print("→ Moving forward...")
+            if self.move_for(0.6, self.drive, CRUISE_SPEED, CRUISE_SPEED, clearance=SAFE_DISTANCE):
+                print("✓ Navigation complete!\n")
+        finally:
+            self.reset_state()
     
     def reorient(self):
         """Full reorientation when stuck or facing large obstacle"""
@@ -480,64 +662,50 @@ class RobotController:
         print("║   FULL REORIENTATION MODE    ║")
         print("╚══════════════════════════════╝")
         
+        self.car.set_motor_model(0, 0, 0, 0)
         best_direction = self.scan_for_best_direction()
         
-        # Back up (with calibration)
-        fl = int(-800 * self.forward_mults[0])
-        rl = int(-800 * self.forward_mults[1])
-        fr = int(-800 * self.forward_mults[2])
-        rr = int(-800 * self.forward_mults[3])
-        self.car.set_motor_model(fl, rl, fr, rr)
-        time.sleep(0.8)
-        
-        # Turn (no calibration needed for rotation)
-        if best_direction == 'left':
-            self.car.set_motor_model(-1500, -1500, 1500, 1500)
-        else:
-            self.car.set_motor_model(1500, 1500, -1500, -1500)
-        
-        time.sleep(0.6)
-        
-        self.car.set_motor_model(0, 0, 0, 0)
-        time.sleep(0.2)
-        
-        self.stopped_counter = 0
-        self.slow_counter = 0
-        self.stuck_counter = 0
-        
-        print("✓ Reorientation complete!\n")
+        try:
+            if self.move_for(0.8, self.drive, -BACKUP_SPEED, -BACKUP_SPEED) and self.turn(best_direction):
+                print("✓ Reorientation complete!\n")
+        finally:
+            self.reset_state()
     
-    def execute_action(self, action, speed, obstacle_position=None):
+    def execute_action(self, action, speed, position=None, detected_object=None, distance=None):
         """Execute the decided action with wheel calibration"""
-        if action == "STOP":
+        # Near things, drive in short bursts. The wheels can't turn any slower.
+        if (action in ("CONTINUE", "VEER", "FOLLOW") and speed and distance is not None
+                and distance < SLOW_DISTANCE
+                and time.monotonic() % (BURST_ON + BURST_OFF) > BURST_ON):
+            self.car.set_motor_model(0, 0, 0, 0)
+            return
+        
+        if action in ("STOP", "LOOK"):
             self.car.set_motor_model(0, 0, 0, 0)
         
         elif action == "VEER":
-            if obstacle_position == "left":
-                left_speed = int(speed * 0.5)
-                right_speed = int(speed * 1.0)
-            elif obstacle_position == "right":
-                left_speed = int(speed * 1.0)
-                right_speed = int(speed * 0.5)
+            # position is the side to steer toward: slow the wheels on that side
+            if position == "left":
+                self.drive(VEER_INNER_SPEED, speed)
             else:
-                left_speed = int(speed * 0.6)
-                right_speed = int(speed * 1.0)
-            
-            # Apply forward calibration
-            fl = int(right_speed * self.forward_mults[0])
-            rl = int(right_speed * self.forward_mults[1])
-            fr = int(left_speed * self.forward_mults[2])
-            rr = int(left_speed * self.forward_mults[3])
-            self.car.set_motor_model(fl, rl, fr, rr)
+                self.drive(speed, VEER_INNER_SPEED)
         
-        elif action in ["FOLLOW", "AVOID", "SLOW", "CONTINUE"]:
-            # Apply forward calibration for straight movement
-            fl = int(speed * self.forward_mults[0])
-            rl = int(speed * self.forward_mults[1])
-            fr = int(speed * self.forward_mults[2])
-            rr = int(speed * self.forward_mults[3])
-            self.car.set_motor_model(fl, rl, fr, rr)
-    
+        elif action == "TURN":
+            self.turn(position, FACE_STEP if detected_object == 'person' else TURN_STEP)
+        
+        elif action == "FOLLOW":
+            offset = position or 0
+            if speed:
+                # Speed up the wheels on the far side to turn toward the person
+                steer = offset * FOLLOW_STEER
+                self.drive(max(MIN_WHEEL_SPEED, speed + steer),
+                           max(MIN_WHEEL_SPEED, speed - steer))
+            else:
+                self.car.set_motor_model(0, 0, 0, 0)
+        
+        else:  # AVOID, CONTINUE
+            self.drive(speed, speed)
+
     def draw_detections(self, frame, detections):
         """Draw bounding boxes and labels on frame"""
         for detection in detections:
@@ -559,15 +727,20 @@ class RobotController:
         """Main control loop"""
         print("Starting robot control system...")
         print("Press 'q' to quit\n")
+        last_status = None
+        frames = person_frames = 0
+        started = time.monotonic()
         
         try:
             while True:
                 frame = self.camera.capture_array()
                 detections = self.detector.detect(frame)
+                frames += 1
+                person_frames += self.find_person(detections, frame.shape[0]) is not None
                 is_moving = self.detect_motion(frame)
                 distance = self.sensor.get_distance()
                 
-                action, speed, detected_object, obstacle_position = self.decide_action(
+                action, speed, detected_object, position = self.decide_action(
                     detections, distance, frame.shape, is_moving
                 )
                 
@@ -578,33 +751,23 @@ class RobotController:
                 elif action == "NAVIGATE_AROUND":
                     self.navigate_around_obstacle(detected_object)
                 
-                elif action == "STOP":
-                    self.execute_action(action, speed)
+                else:
+                    self.execute_action(action, speed, position, detected_object, distance)
                 
-                elif action == "FOLLOW":
-                    self.execute_action(action, speed)
-                    print(f"FOLLOWING {detected_object}")
-                
-                elif action == "AVOID":
-                    self.execute_action(action, speed)
-                    print(f"AVOIDING {detected_object}")
-                
-                elif action == "VEER":
-                    self.execute_action(action, speed, obstacle_position)
-                    direction = obstacle_position if obstacle_position else "ahead"
-                    print(f"VEERING around {detected_object} on {direction} - Distance: {distance:.1f}cm")
-                
-                elif action == "SLOW":
-                    self.execute_action(action, speed)
-                    print(f"SLOWING for {detected_object} - Distance: {distance:.1f}cm")
-                
-                else:  # CONTINUE
-                    self.execute_action(action, speed)
+                # Print a line when something changes, not on every frame
+                shown = "unknown" if distance is None else f"{distance:.1f}cm"
+                status = (action, detected_object, speed != 0)
+                if status != last_status:
+                    where = f", going {position}" if action in ("VEER", "TURN") else ""
+                    holding = " (holding distance)" if action == "FOLLOW" and not speed else ""
+                    print(f"{action}{holding}: {detected_object or 'nothing detected'}"
+                          f"{where} - Distance: {shown}")
+                    last_status = status
                 
                 # Draw detections
                 display_frame = self.draw_detections(frame.copy(), detections)
                 
-                cv2.putText(display_frame, f"Distance: {distance:.1f}cm", 
+                cv2.putText(display_frame, f"Distance: {shown}", 
                            (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
                 cv2.putText(display_frame, f"Action: {action}", 
                            (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
@@ -617,11 +780,22 @@ class RobotController:
         except KeyboardInterrupt:
             print("\nStopping robot...")
         finally:
-            self.car.set_motor_model(0, 0, 0, 0)
+            self.car.close()
+            self.sensor.close()
             self.camera.stop()
             cv2.destroyAllWindows()
+            seconds = time.monotonic() - started
+            print(f"Ran {seconds:.0f}s at {frames / seconds:.1f} frames per second, "
+                  f"person in view {100 * person_frames / max(1, frames):.0f}% of the time")
             print("Robot stopped successfully")
 
 if __name__ == '__main__':
+    # Closing the terminal or stopping the process must also stop the wheels
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+    
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    
     controller = RobotController()
     controller.run()

@@ -14,23 +14,25 @@ Watch the robot autonomously navigate through obstacles:
 
 ### Intelligent Navigation Behaviors
 - **Dynamic Obstacle Avoidance**: Smoothly veers around objects while maintaining forward momentum
-- **Smart Strafing**: Uses mecanum wheels to strafe sideways around small obstacles (cones, bottles, plants)
+- **Smart Strafing**: Uses mecanum wheels to strafe sideways around small obstacles (bottles, cups, plants)
 - **Adaptive Reorientation**: Full backup-and-turn maneuver for large obstacles (furniture, walls)
 - **Vision-Guided Decisions**: Scans left and right to choose the clearest path when stuck
 
 ### Advanced Detection System
 - **Real-time Object Detection**: MobileNet SSD model detects 80+ object classes
 - **Multi-Frame Tracking**: Confirms objects across multiple frames to eliminate false positives
-- **Adaptive Confidence Thresholds**: Lower thresholds for small objects (cones, bottles) for better detection
-- **Object Persistence Memory**: Remembers recently detected objects even when temporarily out of view
+- **Adaptive Confidence Thresholds**: Lower thresholds for small objects (bottles, cups) for better detection
+- **Object Persistence Memory**: Remembers recently detected objects for 2 seconds after they leave the view
 
 ### Safety Features
 - **Ultrasonic Distance Sensing**: Stops within 30cm of obstacles
+- **Motor Watchdog**: Stops the wheels if the program hangs for 0.7 seconds
+- **Sensor Check**: Won't start without a distance reading, and stops if readings drop out
 - **Motion Detection**: Detects when robot is stuck (wheels spinning but not moving) and triggers recovery
 - **Multi-Modal Sensor Fusion**: Combines camera vision with ultrasonic data for robust obstacle detection
 
 ### Special Behaviors
-- **Person Following**: Tracks and follows detected persons
+- **Person Following**: Steers toward a person and holds about 45cm away
 - **Pet Avoidance**: Backs away from detected cats and dogs
 - **Size-Based Logic**: Treats small objects differently than large furniture/walls
 
@@ -128,7 +130,7 @@ If your robot drifts when moving forward:
 1. **Adjust wheel multipliers** in `robot_detector.py`:
 ```python
 # Forward movement calibration
-self.forward_mults = [1.0, 1.5, 1.0, 1.0]  # [FL, RL, FR, RR]
+self.forward_mults = [1.1, 1.05, 1.0, 0.9]  # [FL, RL, FR, RR]
 
 # Strafing calibration  
 self.strafe_mults = [1.05, 0.5, 1.05, 1.0]  # [FL, RL, FR, RR]
@@ -143,57 +145,70 @@ self.strafe_mults = [1.05, 0.5, 1.05, 1.0]  # [FL, RL, FR, RR]
 The robot uses a hierarchical decision system:
 
 ```
-1. STOPPED (< 30cm from obstacle)
-   ├─ Large object (furniture/wall) → Wait → Full REORIENT
-   └─ Small object (cone/bottle) → Wait 2 frames → NAVIGATE_AROUND (strafe)
+1. NO DISTANCE READING
+   └─ STOP until the sensor answers
 
-2. STUCK (wheels spinning, no motion detected)
-   └─ Wait 20 frames → Force REORIENT
+2. STUCK (driving, but the distance or the view isn't changing)
+   └─ Wait 2.6 seconds → REORIENT
 
-3. OBJECT IN PATH (obstacle ahead while moving)
-   ├─ Close (< 50cm) → VEER sharply
-   └─ Far (> 50cm) → VEER gently
+3. PERSON
+   ├─ In view, farther than 45cm → FOLLOW, steering toward them
+   ├─ In view, closer than 45cm → Hold still, turning in small steps to face them
+   ├─ Might be a person → LOOK (hold still) for up to 1.5 seconds
+   └─ Lost → Wait 2 seconds, then turn and look around for up to 15 seconds
 
-4. SPECIAL CASES
-   ├─ Person detected → FOLLOW at high speed
-   └─ Cat/Dog detected → AVOID (backup)
+4. STOPPED (< 30cm from something)
+   ├─ Small object → Wait 0.4 seconds → NAVIGATE_AROUND (strafe)
+   ├─ Large or unknown object → Wait 1 second → REORIENT
+   └─ Person seen a moment ago → Wait 3 seconds → REORIENT
 
-5. CLEAR PATH
+5. TOO CLOSE TO DRIVE PAST (< 50cm, even if the camera sees nothing)
+   └─ LOOK first, then TURN in small steps until there is 65cm of room,
+      or REORIENT after 10 steps
+      (small objects are left for NAVIGATE_AROUND)
+
+6. OBSTACLE IN PATH AND NEARBY (about 1m or less)
+   └─ VEER around it
+
+7. CAT OR DOG IN VIEW
+   └─ AVOID (back away)
+
+8. CLEAR PATH
    └─ CONTINUE forward
 ```
 
 ### Object Classification
 
 - **Large Objects** (require full reorientation): couch, chair, dining table, bed, toilet, refrigerator, tv, person, car, bicycle, etc.
-- **Small Objects** (can navigate around): bottle, cup, vase, cone, toy, book, potted plant, sports ball, etc.
-- **Unknown Objects**: Default to small (navigate around)
+- **Small Objects** (can navigate around): bottle, cup, vase, book, potted plant, sports ball, etc.
+- **Unknown Objects**: Treated like a wall (full reorientation)
 
 ### Navigation Maneuvers
 
 **VEER (Dynamic Avoidance)**
-- Slows one side while maintaining forward speed
-- Obstacle on left → slow left wheels 50%, keep right at 100%
+- Drives a curve toward the side with more room
+- Obstacle on left → slow right wheels to turn right, away from it
 - Smooth curves around obstacles
 
 **NAVIGATE_AROUND (Strafing)**
 1. Back up 0.6 seconds
 2. Scan left and right (vision-guided)
-3. Strafe sideways 0.8 seconds toward clearer side
-4. Move forward 0.6 seconds
+3. Strafe sideways 0.8 seconds toward clearer side, with the sensor facing that way (turns away instead if blocked)
+4. Move forward 0.6 seconds, stopping early if something is within 30cm
 5. Continue exploring
 
 **REORIENT (Full Recovery)**
-1. Back up 0.8 seconds
-2. Scan left and right
+1. Scan left and right
+2. Back up 0.8 seconds (there is no rear sensor)
 3. Turn 90° toward clearer side
 4. Continue exploring
 
 ## Performance
 
-- **Detection Rate**: about 7-8 FPS on Raspberry Pi 4 (measured with detection and distance sensing)
+- **Detection Rate**: about 10 FPS on Raspberry Pi 4 while following a person, with the video window open
 - **Obstacle Detection Range**: 30-300cm (ultrasonic + vision)
 - **Object Classes**: 80+ (COCO dataset)
-- **False Positive Reduction**: Multi-frame tracking requires 2+ consecutive detections
+- **False Positive Reduction**: Multi-frame tracking requires 3 of the last 5 frames
 - **Recovery Time**: ~3-5 seconds for navigation around obstacles
 
 ## Customization
@@ -210,12 +225,7 @@ threshold = 0.35 if is_small else 0.5
 
 ### Changing Navigation Speeds
 
-```python
-"FOLLOW": 800,      # Following person
-"CONTINUE": 600,    # Normal cruising
-"VEER": 350-450,    # Avoiding obstacles
-"AVOID": -400       # Backing from pets
-```
+Speeds, distances and wait times are constants at the top of `robot_detector.py`. 
 
 ### Adding Custom Behaviors
 
@@ -231,7 +241,7 @@ if 'cup' in obj_class:
 **Robot drives backward when it should go forward**
 - Flip `MOTOR_DIRECTION` in `robot_motors.py` between `-1` and `1`
 
-**Program freezes at startup, or the camera doesn't turn**
+**"No reading from the distance sensor", or the camera doesn't turn**
 - Make sure the Load Switch (S2) is on
 - Check the distance sensor wiring: VCC-5V, Trig-TRIG, Echo-ECHO, Gnd-GND
 
@@ -240,6 +250,12 @@ if 'cup' in obj_class:
 
 **"Camera frontend has timed out"**
 - Shut down the Pi and reseat the camera ribbon cable at both ends
+
+**Distance reads about 60cm all the time**
+- The camera head is tilted down and the sensor sees the floor. Raise `HEAD_TILT`
+
+**Wheels hum or stall when turning**
+- Run `wheel_test.py`, then set `MIN_WHEEL_SPEED` and `VEER_INNER_SPEED` above the highest result
 
 **Robot veers to one side**
 - Adjust `forward_mults` calibration values
@@ -252,11 +268,11 @@ if 'cup' in obj_class:
 
 **Getting stuck in loops**
 - Adjust motion detection threshold
-- Increase `max_stuck_time` patience
+- Increase `STUCK_TIME`
 - Check wheel traction on surface
 
 **Never triggers strafing**
-- Check debug output: `[DEBUG] Stopped. Object: ...`
+- Check the log for the object name on the `STOP` line
 - Verify objects aren't classified as "large"
 - Ensure ultrasonic sensor reading < 30cm
 
@@ -265,7 +281,9 @@ if 'cup' in obj_class:
 ```
 robot-vision-navigation/
 ├── robot_detector.py          # Main navigation system
-├── robot_motors.py            # Motor direction setting
+├── robot_motors.py            # Motor direction setting and watchdog
+├── distance_sensor.py         # Distance sensor with dropout detection
+├── wheel_test.py              # Finds the lowest power that turns each wheel
 ├── ssd_mobilenet_v3.tflite   # Object detection model
 ├── coco_labels.txt            # Object class labels
 ├── requirements.txt           # Python dependencies
