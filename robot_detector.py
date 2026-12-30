@@ -36,6 +36,7 @@ HEAD_TILT = 90
 
 # Following a person
 PERSON_CONFIDENCE = 0.4
+PICTURE_SIZE = (640, 480)
 PERSON_WIDTH_CM = 23000  # Distance in cm = this / width in the picture (measured
                          # at 2, 3 and 5 feet; the sensor can miss loose clothing)
 STILL_TIME = 12.0       # A "person" who hasn't moved at all for this long is furniture
@@ -122,7 +123,9 @@ STEER_ROOM = 40         # If it has at least this much more (cm)
 SURVEY_ANGLES = (-45, -22, 0, 22, 45)
 SURVEY_OPEN = 70        # If no direction has this much room, turn around (cm)
 TURN_PULSE = 0.12       # Turn in short steps and check after each one (seconds)
-PULSE_ANGLE = 25        # About how far that turns, if the camera can't tell (degrees)
+PULSE_ANGLE = 23        # About how far that turns, if the camera can't tell (degrees)
+PULSE_LIMITS = (10, 45) # Don't believe the camera outside of these
+FULL_CIRCLE = 18        # Most steps in a full circle
 TURN_AROUND = 150       # Degrees
 PROGRESS_TIME = 2.0     # Driving less than this between surveys means going nowhere
 FLOOR_TURNS = 4         # Small turns away from something on the floor before a survey
@@ -238,6 +241,7 @@ class ObjectDetector:
 
 class RobotController:
     ignore_people_until = 0
+    spotted = None        # Where it saw a person while looking around
     surveyed = False      # Has it looked for open space yet?
     drive_seconds = 0     # Time spent driving since then
     last_think = 0
@@ -275,7 +279,7 @@ class RobotController:
         # Initialize camera
         self.camera = Picamera2()
         config = self.camera.create_preview_configuration(
-            main={"size": (640, 480), "format": "RGB888"}
+            main={"size": PICTURE_SIZE, "format": "RGB888"}
         )
         self.camera.configure(config)
         # Short exposures keep the picture sharp while moving
@@ -1108,23 +1112,51 @@ class RobotController:
         angle = bearing(start) - bearing(x)
         return max(0.0, angle if direction == 'right' else -angle)
     
-    def turn_until(self, direction, least, enough, most):
+    def spot_person(self, frame):
+        """Look for a person while stopped between turns.
+        
+        Returns where they are in the picture, from -1 (left) to 1 (right), or
+        None. Checks a second picture, since up close it often misses people.
+        """
+        if not self.follow_people or time.monotonic() < self.ignore_people_until:
+            return None
+        height = PICTURE_SIZE[1]
+        person = (self.find_person(self.detector.detect(frame), height) or
+                  self.find_person(self.detector.detect(self.camera.capture_array()), height))
+        if not person:
+            return None
+        # Make sure before stopping for them
+        for _ in range(4):
+            if self.car.halted:
+                return None
+            again = self.find_person(self.detector.detect(self.camera.capture_array()), height)
+            if again:
+                x1, _, x2, _ = again['bbox']
+                return max(-1.0, min(1.0, (x1 + x2) / PICTURE_SIZE[0] - 1))
+        return None
+    
+    def turn_until(self, direction, least, enough, most, max_steps=30):
         """Turn in short steps until there is enough room ahead.
         
         Turns at least and at most about this many degrees. Returns a list of
-        (angle, distance ahead) for every step.
+        (angle, distance ahead) for every step. Also stops if it sees a person to
+        follow, and remembers where in self.spotted.
         """
         turned = 0
         steps = []
         _, before = self.look_ahead_now()
-        while turned < most and len(steps) < 30:
+        self.spotted = self.spot_person(before)
+        while turned < most and len(steps) < max_steps and self.spotted is None:
             if not self.turn(direction, TURN_PULSE):
                 break
             distance, after = self.look_ahead_now()
             angle = self.angle_between(before, after, direction)
-            turned += PULSE_ANGLE if angle is None else angle
+            if angle is None or not PULSE_LIMITS[0] <= angle <= PULSE_LIMITS[1]:
+                angle = PULSE_ANGLE
+            turned += angle
             before = after
             steps.append((turned, distance))
+            self.spotted = self.spot_person(after)
             if turned >= least and distance >= enough:
                 break
         return steps
@@ -1135,6 +1167,7 @@ class RobotController:
         going_nowhere = self.surveyed and self.drive_seconds < PROGRESS_TIME
         self.surveyed = True
         self.drive_seconds = 0
+        self.spotted = None
         try:
             if going_nowhere:
                 self.look_all_around()
@@ -1168,27 +1201,26 @@ class RobotController:
             now = time.monotonic()
             self.head.distances = {'left': (None, now), 'right': (None, now)}
             self.look_until = now + LOOK_TIME
+            if self.spotted is not None:
+                print("→ Saw a person while looking around")
+                self.follow_offset = self.spotted
+                self.follow_time = now
     
     def look_all_around(self):
         """Turn in a full circle, then go where there is the most room"""
         direction = random.choice(('left', 'right'))
-        steps = self.turn_until(direction, 0, 9999, 360)
-        if len(steps) < 5:
+        steps = self.turn_until(direction, 0, 9999, 360, FULL_CIRCLE)
+        if len(steps) < 5 or self.spotted is not None:
             return
         room = [min(250, distance) for _, distance in steps]
         count = len(room)
         scores = [(2 * room[i] + room[i - 1] + room[(i + 1) % count]) / 4 for i in range(count)]
-        # Usually the most open way, but not always the same one, or it could
-        # go back and forth between two places forever
-        good = [i for i in range(count) if scores[i] >= 0.8 * max(scores)]
-        best = random.choice(good)
-        # Take the shorter way there from where it stopped
-        angle = steps[best][0]
-        back = 'left' if direction == 'right' else 'right'
-        way, angle = (direction, angle) if angle <= 180 else (back, 360 - angle)
-        done = self.turn_until(way, max(0, angle - 30), 0.75 * room[best], angle + 60)
-        print(f"→ Looked all around: {', '.join(f'{d:.0f}' for d in room)}cm - going for "
-              f"{room[best]:.0f}cm, now {done[-1][1] if done else 0:.0f}cm ahead")
+        # Keep turning until it faces somewhere about that open. Skip a random
+        # part first, or it could go back and forth between two places forever
+        goal = 0.75 * max(scores)
+        done = self.turn_until(direction, random.uniform(0, 180), goal, 540)
+        print(f"→ Looked all around: {', '.join(f'{d:.0f}' for d in room)}cm - wanted "
+              f"{goal:.0f}cm, now {done[-1][1] if done else 0:.0f}cm ahead")
     
     def scan_for_best_direction(self):
         """Scan left and right to find the clearest path"""
