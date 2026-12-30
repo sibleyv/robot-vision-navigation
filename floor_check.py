@@ -27,6 +27,10 @@ TEXTURE_RATIO = 3.0     # On bumpier floors, this many times the floor's texture
 COLOR_DIFFERENCE = 24
 BRIGHTNESS = 105        # Texture is measured as if the floor were this bright
 MIN_WIDTH_CM = 2.5
+# Light shining on the floor is brighter than the floor and has no dark parts. Real
+# things have shadows and gaps: their darkest tenth measured under 0.6 of the floor
+LIGHT_DARKEST = 0.85
+LIGHT_BRIGHTEST = 1.15
 WIDE = 0.75             # Wider than this part of the picture: wall, rug, couch
 
 
@@ -104,7 +108,10 @@ class FloorCheck:
             to_cm = distance / (FOCAL * WIDTH)
             if (right - left) * to_cm < MIN_WIDTH_CM:
                 continue
+            shades = lab[..., 0][y:y + h, x:x + w][part[y:y + h, x:x + w]]
+            darkest, brightest = np.percentile(shades, (10, 90)) / max(30.0, self.brightness)
             objects.append({'distance': distance,
+                            'light': bool(darkest > LIGHT_DARKEST and brightest > LIGHT_BRIGHTEST),
                             'left': (left - WIDTH / 2) * to_cm,
                             'right': (right - WIDTH / 2) * to_cm,
                             'wide': (right - left) > WIDTH * WIDE,

@@ -6,7 +6,9 @@ In ~/robot-logs:
   details-<date>.csv     every decision during one run of the program
 
 The oldest details are deleted when they take up more than MAX_DETAILS_MB.
-No pictures are saved. If saving fails, the robot keeps driving without a log.
+avoided/ has a picture of each thing on the floor it moved away from, and of each
+"person" it decided was furniture, to check for false alarms. Only the latest
+MAX_PICTURES are kept. If saving fails, the robot keeps driving without a log.
 """
 
 import csv
@@ -14,8 +16,11 @@ import glob
 import os
 import time
 
+import cv2
+
 FOLDER = os.path.expanduser('~/robot-logs')
 MAX_DETAILS_MB = 20      # A minute of driving takes about 0.01 MB
+MAX_PICTURES = 200       # About 10 MB
 SHORTEST_DRIVE = 3       # Don't save drives shorter than this (seconds)
 SAVE_EVERY = 5           # Seconds between writes, to go easy on the SD card
 MODE_NAMES = {'auto': 'Follow me', 'explore': 'Explore', 'manual': 'Drive it'}
@@ -82,7 +87,8 @@ class DriveLog:
         drive['turns'] += action == 'TURN'
         drive['looked_for_space'] += action == 'SURVEY'
         drive['got_stuck'] += action == 'REORIENT'
-        if about == 'lost the person' and action == 'TURN' and not self.searching:
+        if not self.searching and (action in ('CHASE', 'OPENING')
+                                   or about == 'lost the person' and action == 'TURN'):
             drive['lost_person'] += 1
             self.searching = True
         elif action == 'FOLLOW' and self.searching:
@@ -93,6 +99,11 @@ class DriveLog:
     def note(self, text):
         if self.drive is not None:
             self._detail(note=text.lstrip('→ ').strip())
+
+    def picture(self, frame, action):
+        """Save what the camera saw when it moved away from something"""
+        if self.drive is not None:
+            self.attempt(self._write_picture, frame, action)
 
     def close(self):
         self.set_mode(None)
@@ -119,6 +130,18 @@ class DriveLog:
         if now - self.saved_at > SAVE_EVERY:
             self.file.flush()
             self.saved_at = now
+
+    def _write_picture(self, frame, action):
+        folder = os.path.join(self.folder, 'avoided')
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        old = sorted(glob.glob(os.path.join(glob.escape(folder), '*.jpg')))
+        for path in old[:max(0, len(old) - MAX_PICTURES + 1)]:
+            os.remove(path)
+        name = f"{time.strftime('%Y-%m-%d_%H-%M-%S')}_{action.lower()}.jpg"
+        ok, data = cv2.imencode('.jpg', frame)
+        if ok:
+            with open(os.path.join(folder, name), 'wb') as f:
+                f.write(data.tobytes())
 
     def _delete_old_details(self):
         files = sorted(glob.glob(os.path.join(glob.escape(self.folder), 'details-*.csv')))

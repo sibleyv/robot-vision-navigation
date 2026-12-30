@@ -71,11 +71,28 @@ STILL_THERE = 15        # If the camera loses someone near, but the distance sta
 STILL_THERE_GAP = 1.0   # The sensor can miss legs for this long (seconds)
 STILL_THERE_TIME = 20.0 # Search anyway after this long without seeing them
 FAR_TIME = 2.0          # Someone near has to look far away this long to count as far
+LIGHT_ROOM = 15         # Light on the floor isn't an object if the distance sensor sees
+                        # at least this far past it (cm)
 EDGE_DISTANCE = 33      # Things this close touch the bottom of the picture (cm)
 SIGHTING_TIME = 0.8     # Judge a person's distance from this long (seconds)
 FRESH_TIME = 0.3        # Only go around things if the person was seen this recently
 ROLL_RATE = 35          # About how fast it drives slowly (cm per second)
+# When someone disappears, for example around a corner, drive to where they were
+# last seen before searching
+CHASE_WAIT = 1.0        # First give the camera this long to find them again (seconds)
+CHASE_NEAREST = 90      # If they were closer than this, just search (cm)
+CHASE_EXTRA = 20        # Go this much past the spot, to see around the corner (cm)
+CHASE_STOP = 50         # Search early if something ahead is closer than this (cm)
+CHASE_SPEED = 700
+CHASE_RATE = 45         # About how fast that is on the real floor (cm per second)
+# Following someone around a corner, it often ends up facing the edge of the wall.
+# Then it looks for the opening beside it.
+OPENING_ANGLES = (22, 45, 65)
+OPENING_ROOM = 90       # An opening has at least this much room (cm)
+MAX_OPENINGS = 2        # Look for one this often before searching on the spot
 PERSON_FEET = 30        # Things this close to a person's distance are their feet (cm)
+CHECK_TIME = 0.5        # If only the distance sensor sees something, stop this long and
+                        # check again. Standing still it's reliable; driving, less so
 SIDESTEP_SPEED = 1200
 SIDESTEP_STEP = 0.3     # Shortest and longest sidestep (seconds)
 SIDESTEP_LONGEST = 0.8
@@ -130,7 +147,7 @@ FULL_CIRCLE = 18        # Most steps in a full circle
 TURN_AROUND = 150       # Degrees
 PROGRESS_TIME = 2.0     # Driving less than this between surveys means going nowhere
 FLOOR_TURNS = 4         # Small turns away from something on the floor before a survey
-ONE_TIME = ('TURN', 'SIDESTEP', 'SURVEY', 'REORIENT', 'NAVIGATE_AROUND')
+ONE_TIME = ('TURN', 'SIDESTEP', 'SURVEY', 'REORIENT', 'NAVIGATE_AROUND', 'OPENING')
 WALL_THINGS = ('tv', 'refrigerator', 'bed', 'oven', 'couch')  # Posters and walls often
                         # look like these; the distance sensor handles them better
 
@@ -321,6 +338,7 @@ class RobotController:
         self.last_detected_time = 0
         self.floor_history = []       # Sidestepping something on the floor
         self.sidesteps = 0
+        self.check_until = None       # Stopped to check what the distance sensor saw
         self.sidestep_direction = None
         self.sidestep_time = SIDESTEP_STEP
         self.floor_turns = 0
@@ -336,6 +354,11 @@ class RobotController:
         self.sightings = []           # Recent (time, distance by width, reach) of the person
         self.holding = False
         self.follow_time = None
+        self.chase_left = None        # How far it still is to where they were last seen
+        self.chased = False           # Already went there
+        self.chase_time = 0
+        self.chase_from = None        # Distance ahead at that time
+        self.openings = 0             # Looked for a way around the corner this often
         self.person_seen = None       # Last time the person was really in view
         self.person_gap = 0
         self.person_bottoms = []
@@ -490,6 +513,17 @@ class RobotController:
         self.floor_history = (self.floor_history + [blocker is not None])[-4:]
         seen = sum(self.floor_history)
         
+        if self.check_until is not None:
+            if now < self.check_until:
+                return "LOOK", 0, 'object on the floor', None
+            self.check_until = None
+            if seen < 3:
+                self.note("→ Stopped to check: nothing there after all")
+        elif (self.sidesteps == 0 and seen >= 3 and self.driving
+              and blocker is not None and blocker.get('sensor_only')):
+            self.check_until = now + CHECK_TIME
+            return "LOOK", 0, 'object on the floor', None
+        
         if self.sidesteps == 0 and seen < 3:
             if now < self.pass_until and distance >= SAFE_DISTANCE and not self.holding:
                 return "PASS", PASS_SPEED, 'object on the floor', None
@@ -551,7 +585,10 @@ class RobotController:
         
         A real object is seen farther away first, or by the distance sensor.
         Rugs and patterned floors show up there out of nothing.
+        Also drop light shining on the floor, if the distance sensor sees past it.
         """
+        floor_objects = [thing for thing in floor_objects if not (
+            thing.get('light') and distance > thing['distance'] + LIGHT_ROOM)]
         if any(EDGE_DISTANCE <= thing['distance'] <= 75 and not thing['wide']
                and abs(thing['left'] + thing['right']) / 2 < 30 for thing in floor_objects):
             self.floor_ahead_time = now
@@ -642,6 +679,19 @@ class RobotController:
         elif now - self.last_detected_time > MEMORY_TIME:
             self.last_detected_object = None
         
+        if self.chase_left is not None:
+            if self.driving:
+                passed = min(0.3, now - self.chase_time)
+                rate = ROLL_RATE if distance < SLOW_DISTANCE else CHASE_RATE
+                # The distance to what's ahead shows how far it really drove, unless
+                # it jumps because the sensor now sees something else
+                closer = (self.chase_from or 0) - distance
+                if not 0.5 * rate * passed < closer < 2 * rate * passed:
+                    closer = rate * passed
+                self.chase_left -= closer
+            self.chase_from = distance
+            self.chase_time = now
+        
         # CASE 2: STUCK (driving, but the distance or the view isn't changing)
         if self.distance_is_stuck(distance, now):
             self.note(f"→ Distance stuck at {distance:.1f}cm - REORIENT")
@@ -671,6 +721,9 @@ class RobotController:
             self.width_gaps = [sight[1] for sight in self.sightings]
             self.person_bottoms = [sight[2] for sight in self.sightings]
             self.person_seen = now
+            self.chase_left = None
+            self.chased = False
+            self.openings = 0
             self.person_gap, near = self.judge_person()
             if near:
                 self.near_time = now
@@ -695,16 +748,18 @@ class RobotController:
             self.sidesteps = 0
             self.floor_history = []
             self.pass_until = 0
-        elif (self.sidesteps or now < self.pass_until or
+        elif (self.sidesteps or now < self.pass_until or self.chase_left is not None or
               not ((person and not confirmed) or (following and since_seen > FRESH_TIME))):
             # (While it stands still looking for someone, there's nothing to avoid)
             things = list(floor_objects)
-            if (following and since_seen < NEAR_PERSON_TIME and distance < FLOOR_DISTANCE
+            if (following and self.chase_left is None
+                    and since_seen < NEAR_PERSON_TIME and distance < FLOOR_DISTANCE
                     and self.person_gap > distance + PERSON_BEHIND
                     and not any(abs(thing['distance'] - distance) < 20 for thing in things)):
                 # The distance sensor sees something in front of the person that
                 # the floor check missed
-                things.append({'distance': distance, 'left': -10, 'right': 10, 'wide': False})
+                things.append({'distance': distance, 'left': -10, 'right': 10, 'wide': False,
+                               'sensor_only': True})
             avoid = self.avoid_floor_object(things, distance, following, now)
         if avoid:
             if following:
@@ -754,9 +809,28 @@ class RobotController:
         elif self.count_recent_detections('person') == 0:
             self.maybe_person_since = None
         
-        # Lost them: wait a moment, then look around instead of driving off
+        # Lost them: wait a moment, go to where they were, then look around
         if self.follow_time is not None:
             lost_for = now - self.follow_time
+            if (self.chase_left is None and not self.chased and not self.near
+                    and lost_for > CHASE_WAIT and self.person_gap > CHASE_NEAREST):
+                self.chase_left = self.person_gap + CHASE_EXTRA - ROLL_RATE * FOLLOW_LOST_TIME
+                self.chase_time = now
+            if self.chase_left is not None:
+                self.holding = False
+                self.width_gaps = []
+                # Start the search from here once it arrives
+                self.follow_time = now - PERSON_LOST_TIME
+                if self.chase_left > 0 and distance > CHASE_STOP:
+                    speed = SLOW_SPEED if distance < SLOW_DISTANCE else CHASE_SPEED
+                    return "CHASE", speed, 'where they were last seen', None
+                if self.chase_left > CHASE_EXTRA and self.openings < MAX_OPENINGS:
+                    self.openings += 1
+                    return "OPENING", 0, 'a way around the corner', None
+                self.chase_left = None
+                self.chased = True
+                self.look_until = now + LOOK_TIME
+                return "LOOK", 0, 'lost the person', None
             if lost_for > PERSON_LOST_TIME:
                 self.holding = False
                 self.width_gaps = []
@@ -871,7 +945,7 @@ class RobotController:
         """
         now = time.monotonic()
         head = self.head
-        if self.last_decision[0] in ("CONTINUE", "VEER", "FOLLOW") and self.last_decision[1]:
+        if self.last_decision[0] in ("CONTINUE", "VEER", "FOLLOW", "CHASE") and self.last_decision[1]:
             self.drive_seconds += min(0.3, now - self.last_think)
         self.last_think = now
         
@@ -889,6 +963,8 @@ class RobotController:
                                       floor_objects=floor_objects)
         if self.never_moves(frame, decision, now):
             self.note("→ That person hasn't moved at all, so it's probably furniture")
+            if self.log:
+                self.log.picture(frame, 'furniture')
             self.ignore_people_until = now + IGNORE_TIME
             decision = ("SURVEY", 0, 'not a person', None)
         # This is repeated while the head moves, so never keep a one-time move
@@ -1214,6 +1290,50 @@ class RobotController:
                 self.follow_offset = self.spotted
                 self.follow_time = now
     
+    def find_opening(self):
+        """The way to where the person was is blocked: turn to an opening beside it"""
+        self.car.set_motor_model(0, 0, 0, 0)
+        side = 'left' if self.follow_offset < 0 else 'right'  # Where the person went
+        other = 'left' if side == 'right' else 'right'
+        self.spotted = None
+        found = None
+        try:
+            # Past the corner, the person's side comes first
+            for direction in (other, side) if self.openings == 1 else (side, other):
+                sign = -1 if direction == 'left' else 1
+                for angle in OPENING_ANGLES:
+                    room = self.measure(sign * angle)
+                    if room >= OPENING_ROOM:
+                        found = direction, angle
+                        break
+                if found or self.car.halted:
+                    break
+            self.point_head(self.servo_center)
+            time.sleep(0.2)
+            if found:
+                self.turn_until(found[0], 0, OPENING_ROOM, 90)
+                self.note(f"→ Found a way around the corner, {found[1]} degrees to the {found[0]}")
+            else:
+                self.note("→ No way around the corner")
+        finally:
+            # Keep what it knows about the person, but not the old pictures
+            keep = {name: getattr(self, name) for name in
+                    ('follow_offset', 'person_gap', 'person_seen', 'person_bottoms',
+                     'chase_left', 'openings')}
+            self.reset_state()
+            self.center_head()
+            now = time.monotonic()
+            self.look_until = now + LOOK_TIME
+            self.follow_time = now
+            if self.spotted is not None:
+                self.follow_offset = self.spotted
+            else:
+                vars(self).update(keep)
+                self.chase_time = now
+                self.follow_time = now - PERSON_LOST_TIME
+                if not found:
+                    self.chase_left = 0
+    
     def look_all_around(self):
         """Turn in a full circle, then go where there is the most room"""
         direction = random.choice(('left', 'right'))
@@ -1368,7 +1488,7 @@ class RobotController:
             else:
                 self.car.set_motor_model(0, 0, 0, 0)
         
-        else:  # AVOID, CONTINUE, PASS
+        else:  # AVOID, CONTINUE, PASS, CHASE
             self.drive(speed, speed)
 
     def log_details(self, floor_objects):
@@ -1478,11 +1598,18 @@ class RobotController:
                 elif action == "SURVEY":
                     self.survey()
                 
+                elif action == "OPENING":
+                    self.find_opening()
+                
                 elif action == "NAVIGATE_AROUND":
                     self.navigate_around_obstacle(detected_object)
                 
                 else:
                     self.execute_action(action, speed, position, detected_object, distance)
+                
+                # Keep a picture of what it's avoiding, to check for false alarms
+                if self.log and detected_object == 'object on the floor' and action in ONE_TIME:
+                    self.log.picture(frame, action)
                 
                 # Print a line when something changes, not on every frame
                 shown = "unknown" if distance is None else f"{distance:.1f}cm"

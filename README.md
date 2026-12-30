@@ -20,6 +20,7 @@ Watch the robot autonomously navigate through obstacles:
 
 ### Advanced Detection System
 - **Floor Check**: Spots things on the floor by their texture and color, even if the model doesn't recognize them (tested with dog toys on a wood floor)
+- **Reflection Check**: Ignores bright patches of light on the floor when the distance sensor sees past them
 - **Real-time Object Detection**: MobileNet SSD model detects 80+ object classes
 - **Multi-Frame Tracking**: Confirms objects across multiple frames to eliminate false positives
 - **Adaptive Confidence Thresholds**: Lower thresholds for small objects (bottles, cups) for better detection
@@ -34,6 +35,7 @@ Watch the robot autonomously navigate through obstacles:
 
 ### Special Behaviors
 - **Person Following**: Steers toward a person and holds about 45cm away
+- **Following Around Corners**: Drives to where it last saw the person, looks for the opening if a wall is in the way, then searches from there
 - **Pet Avoidance**: Backs away from detected cats and dogs
 - **Size-Based Logic**: Treats small objects differently than large furniture/walls
 
@@ -151,7 +153,7 @@ Drives are saved in `~/robot-logs` as CSV files, which open in Excel or Google S
 - `drives.csv`: one line per drive (time, sidesteps, how often it got stuck, lost and found you). The dashboard shows the latest under **Last drives** and can download the file
 - `details-*.csv`: every decision. The oldest are deleted when they reach 20 MB in total
 
-No pictures are saved.
+Pictures of the things on the floor it moved away from are kept in the `avoided` folder there (latest 200), to check for false alarms.
 - The connection isn't encrypted. Use it only on your home network, and never forward its port to the internet
 
 ### Calibration (Optional)
@@ -184,6 +186,7 @@ The robot uses a hierarchical decision system:
 
 3. SOMETHING ON THE FLOOR IN THE WAY (< 60cm, recognized or not)
    ├─ Following someone → Check that side for room, SIDESTEP, then PASS straight by it
+   │  (if only the distance sensor sees it, stop for 0.5 seconds and check again first)
    └─ Exploring → Turn away in small steps, or SURVEY (see 6) after 4 of them
 
 4. PERSON
@@ -191,7 +194,9 @@ The robot uses a hierarchical decision system:
    ├─ In view, closer than 45cm → Hold still, turning in small steps to face them
    ├─ Hasn't moved at all for 12 seconds → Probably furniture: SURVEY and move on
    ├─ Might be a person → LOOK (hold still) for up to 1.5 seconds
-   └─ Lost → Wait 2 seconds, then turn and look around for up to 8 seconds, then explore to find them
+   ├─ Lost from more than 90cm away → CHASE: drive to where they were last seen
+   │  (blocked by a wall → OPENING: look for a way around it), then search there
+   └─ Lost up close → Wait 2 seconds, then turn and look around, then explore to find them
 
 5. STOPPED (< 30cm from something)
    ├─ Small object → Wait 0.4 seconds → NAVIGATE_AROUND (strafe)
