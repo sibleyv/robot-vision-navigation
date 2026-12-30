@@ -65,6 +65,10 @@ class Car(motor.Ordinary_Car):
     def halted(self):
         return self._halted
 
+    @property
+    def moving(self):
+        return self._moving
+
     def _watch(self):
         while not self._closed.wait(0.05):
             with self._lock:

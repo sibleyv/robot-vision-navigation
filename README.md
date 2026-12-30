@@ -148,7 +148,7 @@ If your robot drifts when moving forward:
 1. **Adjust wheel multipliers** in `robot_detector.py`:
 ```python
 # Forward movement calibration
-self.forward_mults = [1.1, 1.05, 1.0, 0.9]  # [FL, RL, FR, RR]
+self.forward_mults = [1.13, 1.08, 0.97, 0.87]  # [FL, RL, FR, RR]
 
 # Strafing calibration  
 self.strafe_mults = [1.05, 0.5, 1.05, 1.0]  # [FL, RL, FR, RR]
@@ -281,7 +281,7 @@ if 'cup' in obj_class:
 - The camera head is tilted down and the sensor sees the floor. Raise `HEAD_TILT`
 
 **Wheels hum or stall when turning**
-- Run `wheel_test.py`, then set `MIN_WHEEL_SPEED` and `VEER_INNER_SPEED` above the highest result
+- Run `wheel_test.py`, then set `MIN_WHEEL_SPEED` above the highest result. If it stalls while rolling slowly, raise `MIN_ROLL_SPEED`
 
 **Robot veers to one side**
 - Adjust `forward_mults` calibration values

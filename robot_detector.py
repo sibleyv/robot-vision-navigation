@@ -8,6 +8,7 @@ import numpy as np
 from picamera2 import Picamera2
 from libcamera import controls
 import signal
+import math
 import time
 
 # Add Freenove code to path and import their modules
@@ -39,8 +40,8 @@ PERSON_WIDTH_CM = 23000  # Distance in cm = this / width in the picture (measure
                          # at 2, 3 and 5 feet; the sensor can miss loose clothing)
 FACE_DISTANCE = 90       # Closer than this, turn to face them before driving
 PERSON_FLOOR_LINE = 0.5  # People reach below this part of the picture; posters don't
-FOLLOW_MIN_SPEED = 950
-FOLLOW_MAX_SPEED = 1200
+FOLLOW_MIN_SPEED = 500
+FOLLOW_MAX_SPEED = 1000
 FOLLOW_STEER = 500      # How hard to steer while driving
 FOLLOW_LOST_TIME = 0.5  # Keep going this long if detection drops out
 
@@ -56,17 +57,23 @@ PASS_TIME = 1.5         # Then drive straight this long to get past it
 
 # Driving speeds. Off the ground, wheel_test.py measured 450-700 to start the
 # wheels turning. The floor needs more, so no wheel gets less than the minimum.
-MIN_WHEEL_SPEED = 850
+MIN_WHEEL_SPEED = 850   # For turning and sidestepping, which start from a stop
+# Once rolling, the wheels need much less: 450 rolled smoothly on the floor and
+# 350 stalled. So give them a short push, then settle to a slower steady speed.
+PUSH_SPEED = 1000
+PUSH_TIME = 0.2
+MIN_ROLL_SPEED = 450
+SPEED_CHANGE = 2000     # Most the speed may change per second
 CRUISE_SPEED = 1000
 BACKUP_SPEED = 1000
-VEER_SPEED = 1500        # Outer wheels
-VEER_INNER_SPEED = 850  # Inner wheels
+VEER_SPEED = 950        # Outer wheels
+VEER_INNER_SPEED = 500  # Inner wheels
 TURN_SPEED = 1500       # Turning on the spot
 MANUAL_SLOW = 900       # Driving from the dashboard
 MANUAL_FAST = 1300
-SLOW_DISTANCE = 120     # Closer than this (cm), drive in short bursts to go slower
-BURST_ON = 0.15         # Seconds driving, then seconds stopped, in each burst
-BURST_OFF = 0.12
+SLOW_DISTANCE = 120     # Closer than this (cm), drive slowly
+SLOW_SPEED = 550
+PASS_SPEED = 600        # Driving past something it sidestepped
 
 # Timing (in seconds)
 MOTOR_WATCHDOG = 0.7    # Stop the wheels if the program hangs this long
@@ -77,7 +84,7 @@ STUCK_TIME = 2.6        # Driving without the view or the distance changing
 STUCK_DISTANCE = 3      # Distance changes smaller than this (cm) don't count
 TURN_STEP = 0.2         # Turn this long, then stop and look
 FACE_STEP = 0.12        # Smaller step, to face a person
-LOOK_TIME = 0.5         # Time to look after each step (moving blurs the picture)
+LOOK_TIME = 0.4         # Time to look after each step (moving blurs the picture)
 MAX_TURN_STEPS = 10     # Turning this many steps without finding room means stuck
 MAYBE_PERSON_TIME = 1.5 # Longest wait to confirm a possible person
 SEARCH_TIME = 15.0      # Look around this long for a person who disappeared
@@ -187,7 +194,7 @@ class RobotController:
         
         # Motor calibration for FORWARD movement
         # Adjust these if pulling left/right when going forward
-        self.forward_mults = [1.1, 1.05, 1.0, 0.9]  # [FL, RL, FR, RR]
+        self.forward_mults = [1.13, 1.08, 0.97, 0.87]  # [FL, RL, FR, RR]
         
         # Motor calibration for STRAFING (from your calibration)
         self.strafe_mults = [1.05, 0.5, 1.05, 1.0]  # [FL, RL, FR, RR]
@@ -248,6 +255,9 @@ class RobotController:
         self.sidesteps = 0
         self.sidestep_direction = None
         self.pass_until = 0
+        self.wheel_speeds = None      # Current [left, right] while driving
+        self.push_until = 0
+        self.drive_time = 0
         self.follow_offset = 0
         self.follow_gap = 0
         self.width_gaps = []
@@ -380,7 +390,7 @@ class RobotController:
         
         if self.sidesteps == 0 and seen < 3:
             if now < self.pass_until and distance >= SAFE_DISTANCE and not self.holding:
-                return "PASS", CRUISE_SPEED, 'object on the floor', None
+                return "PASS", PASS_SPEED, 'object on the floor', None
             return None
         
         # Hold still until the picture is steady and there are enough looks
@@ -390,7 +400,7 @@ class RobotController:
         if seen == 0:
             self.sidesteps = 0
             self.pass_until = now + PASS_TIME
-            return "PASS", CRUISE_SPEED, 'object on the floor', None
+            return "PASS", PASS_SPEED, 'object on the floor', None
         
         if blocker is None:
             return "LOOK", 0, 'object on the floor', None
@@ -506,7 +516,8 @@ class RobotController:
                      for thing in floor_objects if not thing['wide'])
         
         # CASE 4: FOLLOW A PERSON
-        if person and self.is_persistent_object('person'):
+        just_followed = self.follow_time is not None and now - self.follow_time < PERSON_LOST_TIME
+        if person and (just_followed or self.is_persistent_object('person')):
             x1, _, x2, _ = person['bbox']
             offset = max(-1.0, min(1.0, (x1 + x2) / frame_width - 1))
             self.follow_offset = offset
@@ -523,7 +534,7 @@ class RobotController:
             speed = 0 if self.holding else self.follow_speed(gap)
             self.follow_gap = gap
             
-            if gap < FACE_DISTANCE and abs(offset) > 0.35:
+            if gap < FACE_DISTANCE and abs(offset) > (0.35 if self.holding else 0.5):
                 # Nearby but off to the side: turn a little, never drive past them
                 if looking:
                     return "LOOK", 0, 'person', None
@@ -622,19 +633,38 @@ class RobotController:
         self.servo_angle = target_angle
         time.sleep(step_delay)
     
-    def set_wheels(self, fl, rl, fr, rr):
+    def set_wheels(self, fl, rl, fr, rr, least=MIN_WHEEL_SPEED):
         """Send wheel speeds, raising any that are too weak to turn a wheel"""
         def enough(speed):
             if speed == 0:
                 return 0
-            return int(max(MIN_WHEEL_SPEED, abs(speed)) * (1 if speed > 0 else -1))
+            return int(max(least, abs(speed)) * (1 if speed > 0 else -1))
         
         self.car.set_motor_model(enough(fl), enough(rl), enough(fr), enough(rr))
     
     def drive(self, left, right):
-        """Drive with forward calibration applied"""
+        """Drive smoothly: a short push from a stop, then gradual speed changes"""
+        now = time.monotonic()
+        wanted = [left, right]
+        forward = left + right > 0
+        
+        if (not self.car.moving or self.wheel_speeds is None
+                or (sum(self.wheel_speeds) > 0) != forward):
+            push = PUSH_SPEED if forward else -PUSH_SPEED
+            self.wheel_speeds = [push, push]
+            self.push_until = now + PUSH_TIME
+        elif now >= self.push_until:
+            most = SPEED_CHANGE * min(0.2, now - self.drive_time)
+            self.wheel_speeds = [old + max(-most, min(most, new - old))
+                                 for old, new in zip(self.wheel_speeds, wanted)]
+        self.drive_time = now
+        
+        # Apply the minimum before the calibration, or it would cancel the
+        # calibration at low speeds and the robot would pull to one side
+        left, right = [math.copysign(max(MIN_ROLL_SPEED, abs(speed)), speed)
+                       for speed in self.wheel_speeds]
         fl, rl, fr, rr = self.forward_mults
-        self.set_wheels(left * fl, left * rl, right * fr, right * rr)
+        self.set_wheels(left * fl, left * rl, right * fr, right * rr, 0)
     
     def strafe(self, speed):
         """Strafe with strafe calibration applied (positive = right)"""
@@ -780,12 +810,8 @@ class RobotController:
     
     def execute_action(self, action, speed, position=None, detected_object=None, distance=None):
         """Execute the decided action with wheel calibration"""
-        # Near things, drive in short bursts. The wheels can't turn any slower.
-        if (action in ("CONTINUE", "VEER", "FOLLOW", "PASS") and speed and distance is not None
-                and distance < SLOW_DISTANCE
-                and time.monotonic() % (BURST_ON + BURST_OFF) > BURST_ON):
-            self.car.set_motor_model(0, 0, 0, 0)
-            return
+        if action == "CONTINUE" and (distance is None or distance < SLOW_DISTANCE):
+            speed = SLOW_SPEED
         
         if action in ("STOP", "LOOK"):
             self.car.set_motor_model(0, 0, 0, 0)
@@ -808,8 +834,8 @@ class RobotController:
             if speed:
                 # Speed up the wheels on the far side to turn toward the person
                 steer = offset * FOLLOW_STEER
-                self.drive(max(MIN_WHEEL_SPEED, speed + steer),
-                           max(MIN_WHEEL_SPEED, speed - steer))
+                self.drive(max(MIN_ROLL_SPEED, speed + steer),
+                           max(MIN_ROLL_SPEED, speed - steer))
             else:
                 self.car.set_motor_model(0, 0, 0, 0)
         
