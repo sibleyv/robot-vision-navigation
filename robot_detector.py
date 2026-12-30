@@ -26,9 +26,12 @@ class ObjectDetector:
                  labels_path='coco_labels.txt'):
         """Initialize the object detection model"""
         try:
-            import tflite_runtime.interpreter as tflite
+            import ai_edge_litert.interpreter as tflite
         except ImportError:
-            import tensorflow.lite as tflite
+            try:
+                import tflite_runtime.interpreter as tflite
+            except ImportError:
+                import tensorflow.lite as tflite
         
         # Load TFLite model
         self.interpreter = tflite.Interpreter(model_path=model_path)
@@ -46,7 +49,7 @@ class ObjectDetector:
     def detect(self, frame, confidence_threshold=0.5):
         """Run object detection on a frame with adaptive confidence"""
         # Preprocess image
-        img_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        img_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         img_resized = cv2.resize(img_rgb, self.input_shape)
         input_data = np.expand_dims(img_resized, axis=0)
         

@@ -1,4 +1,4 @@
-tflite-runtime
+ai-edge-litert
 opencv-python
 numpy
 picamera2
