@@ -143,6 +143,15 @@ Open the address it prints on your phone and enter the PIN. The robot stays stil
 - When driving, the robot stops if you let go or the phone loses its connection. In **Follow me** and **Explore**, it keeps going without the phone
 - Driving forward is blocked within 30cm of an obstacle. Sideways and backward aren't checked
 - The PIN is saved in `~/.config/robot-dashboard/pin`. Delete that file to get a new one
+
+### Drive Log
+
+Drives are saved in `~/robot-logs` as CSV files, which open in Excel or Google Sheets:
+
+- `drives.csv`: one line per drive (time, sidesteps, how often it got stuck, lost and found you). The dashboard shows the latest under **Last drives** and can download the file
+- `details-*.csv`: every decision. The oldest are deleted when they reach 20 MB in total
+
+No pictures are saved.
 - The connection isn't encrypted. Use it only on your home network, and never forward its port to the internet
 
 ### Calibration (Optional)
@@ -328,6 +337,7 @@ robot-vision-navigation/
 ├── dashboard.html             # Phone dashboard: page
 ├── robot_motors.py            # Motor direction setting and watchdog
 ├── distance_sensor.py         # Distance sensor with dropout detection
+├── drive_log.py               # Saves drives as CSV files
 ├── floor_check.py             # Finds unrecognized things on the floor
 ├── head_sweep.py              # Looks left and right while exploring
 ├── wheel_test.py              # Finds the lowest power that turns each wheel

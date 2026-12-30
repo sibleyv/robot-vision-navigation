@@ -52,8 +52,9 @@ def load_pin():
 class Dashboard:
     """Shared between the robot's main loop and the web server"""
 
-    def __init__(self, car, port=PORT, pin=None):
+    def __init__(self, car, port=PORT, pin=None, log=None):
         self.car = car
+        self.log = log
         self.pin = pin or load_pin()
         self.lock = threading.Lock()
         self.new_frame = threading.Condition()
@@ -177,14 +178,21 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/':
             with open(PAGE, 'rb') as f:
                 self.reply(200, f.read(), 'text/html; charset=utf-8')
-        elif self.path not in ('/status', '/video'):
+        elif self.path not in ('/status', '/video', '/drives', '/drives.csv'):
             self.reply(404, {'error': 'not found'})
         elif not self.get_session():
             self.reply(401, {'error': 'log in'})
         elif self.path == '/status':
             self.reply(200, {'mode': self.dashboard.mode, **self.dashboard.status})
-        else:
+        elif self.path == '/video':
             self.send_video()
+        elif not self.dashboard.log:
+            self.reply(404, {'error': 'no drive log'})
+        elif self.path == '/drives':
+            self.reply(200, self.dashboard.log.recent())
+        else:
+            self.reply(200, self.dashboard.log.csv_bytes(), 'text/csv; charset=utf-8',
+                       [('Content-Disposition', 'attachment; filename="robot-drives.csv"')])
 
     def do_POST(self):
         if not self.allowed():

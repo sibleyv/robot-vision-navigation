@@ -26,6 +26,11 @@
   #pad button { min-height:68px; font-size:15px; }
   #pad button.held { background:#2b6cb0; border-color:#2b6cb0; }
   #pad:not(.ready) button { opacity:.4; }
+  #drives { margin-top:14px; border:1px solid var(--line); border-radius:12px; background:var(--panel); padding:0 12px; }
+  #drives summary { padding:13px 0; cursor:pointer; }
+  #drives p { margin:0 0 12px; color:var(--dim); font-size:15px; }
+  #drives p b { color:var(--text); font-weight:600; }
+  #drives a { display:block; padding:12px 0; color:#7cc4ff; }
 </style>
 </head>
 <body>
@@ -54,6 +59,11 @@
     <button data-move="right">Slide ▶</button>
     <button id="fast" style="grid-column:1/-1;min-height:48px" aria-pressed="false">Speed: slow</button>
   </div>
+  <details id="drives">
+    <summary>Last drives</summary>
+    <div id="list"></div>
+    <a href="/drives.csv" download="robot-drives.csv">Download all as a spreadsheet (CSV)</a>
+  </details>
 </main>
 <script>
 const $ = id => document.getElementById(id);
@@ -73,7 +83,7 @@ function showMode(m) {
 }
 async function setMode(m) {
   release();
-  try { if ((await post('/mode', {mode:m})).ok) showMode(m); }
+  try { if ((await post('/mode', {mode:m})).ok) { showMode(m); setTimeout(showDrives, 1000); } }
   catch { $('action').textContent = 'No connection! Use the power switch.'; }
 }
 function send() { post('/move', {move:held, fast, n:++n}).catch(() => {}); }
@@ -96,6 +106,30 @@ $('stop').addEventListener('pointerdown', () => setMode('stopped'));
 $('stop').addEventListener('click', () => { if (mode !== 'stopped') setMode('stopped'); });
 document.querySelectorAll('[data-mode]').forEach(b => b.addEventListener('click', () => setMode(b.dataset.mode)));
 $('fast').addEventListener('click', () => { fast = !fast; $('fast').textContent = 'Speed: ' + (fast ? 'fast' : 'slow'); $('fast').setAttribute('aria-pressed', fast); });
+const minutes = s => s < 60 ? s + ' sec' : (s / 60).toFixed(1) + ' min';
+const many = (n, word) => n + ' ' + word + (n == 1 ? '' : 's');
+function line(title, text) {
+  const p = document.createElement('p'), b = document.createElement('b');
+  b.textContent = title; p.append(b, document.createElement('br'), text); $('list').append(p);
+}
+async function showDrives() {
+  if (!$('drives').open) return;
+  try {
+    const r = await fetch('/drives');
+    if (r.status === 401) return showLogin();
+    const s = await r.json();
+    $('list').replaceChildren();
+    if (!r.ok || !s.drives.length) return line('No drives saved yet', 'They show up here after you press STOP.');
+    for (const d of s.drives) {
+      let text = `${minutes(+d.seconds)}, moving ${minutes(+d.seconds_moving)}`;
+      if (d.mode !== 'Drive it') text += `, ${many(d.sidesteps, 'sidestep')}, stuck ${many(d.got_stuck, 'time')}`;
+      if (d.mode === 'Follow me') text += `, lost you ${many(d.lost_person, 'time')}, found you ${many(d.found_person, 'time')}`;
+      line(`${d.mode} – ${d.date} ${d.time.slice(0, 5)}`, text);
+    }
+    line('All together', `${many(s.total.drives, 'drive')}, ${minutes(s.total.seconds)}`);
+  } catch { $('list').replaceChildren(); line("Can't load the drives", 'Close this and open it again.'); }
+}
+$('drives').addEventListener('toggle', showDrives);
 addEventListener('blur', release);
 document.addEventListener('visibilitychange', () => { if (document.hidden) release(); });
 $('login').addEventListener('submit', async e => {

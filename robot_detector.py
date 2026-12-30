@@ -21,6 +21,7 @@ import robot_motors
 import servo
 from distance_sensor import RobotDistanceSensor
 from floor_check import FloorCheck
+from drive_log import DriveLog, feet
 from head_sweep import HeadSweep, SIDE_TIME, SIDE_LIMIT
 
 # Distance thresholds (in cm)
@@ -245,6 +246,7 @@ class RobotController:
     surveyed = False      # Has it looked for open space yet?
     drive_seconds = 0     # Time spent driving since then
     last_think = 0
+    log = None            # DriveLog, or None to not save anything
     follow_people = True  # False in Explore mode: go around people instead
     
     def __init__(self):
@@ -352,6 +354,12 @@ class RobotController:
         self.last_distance = None
         self.head.look_ahead(time.monotonic())
         self.head.forget()
+    
+    def note(self, text):
+        """Print something worth knowing, and save it in the drive log"""
+        print(text)
+        if self.log:
+            self.log.note(text)
     
     def point_head(self, angle):
         self.servo.set_servo_pwm('0', angle)
@@ -515,7 +523,7 @@ class RobotController:
             return "TURN", TURN_SPEED, 'object on the floor', self.floor_turn_direction
         
         if self.sidesteps >= MAX_SIDESTEPS:
-            print("→ Could not sidestep it - REORIENT")
+            self.note("→ Could not sidestep it - REORIENT")
             return "REORIENT", 0, 'object on the floor', None
         
         if self.sidesteps == 0:
@@ -636,14 +644,14 @@ class RobotController:
         
         # CASE 2: STUCK (driving, but the distance or the view isn't changing)
         if self.distance_is_stuck(distance, now):
-            print(f"→ Distance stuck at {distance:.1f}cm - REORIENT")
+            self.note(f"→ Distance stuck at {distance:.1f}cm - REORIENT")
             return "REORIENT", 0, None, None
         
         if self.driving and not is_moving:
             if self.stuck_since is None:
                 self.stuck_since = now
             elif now - self.stuck_since > STUCK_TIME:
-                print("→ Motion stuck - REORIENT")
+                self.note("→ Motion stuck - REORIENT")
                 return "REORIENT", 0, None, None
         else:
             self.stuck_since = None
@@ -766,7 +774,7 @@ class RobotController:
             if lost_for < SEARCH_TIME:
                 # Search toward the side where they were last seen
                 return "TURN", TURN_SPEED, 'lost the person', 'left' if self.follow_offset < 0 else 'right'
-            print("→ Person not found - driving around to look for them")
+            self.note("→ Person not found - driving around to look for them")
             self.follow_time = None
         
         # CASE 5: STOPPED (something closer than SAFE_DISTANCE)
@@ -778,10 +786,10 @@ class RobotController:
             
             if stopped_object and not self.is_large_object(stopped_object):
                 if waited > SMALL_WAIT:
-                    print(f"→ Small object '{stopped_object}' - NAVIGATE_AROUND")
+                    self.note(f"→ Small object '{stopped_object}' - NAVIGATE_AROUND")
                     return "NAVIGATE_AROUND", 0, stopped_object, None
             elif waited > (PERSON_WAIT if stopped_object == 'person' else LARGE_WAIT):
-                print(f"→ {stopped_object or 'Unknown obstacle'} - REORIENT")
+                self.note(f"→ {stopped_object or 'Unknown obstacle'} - REORIENT")
                 return "REORIENT", 0, stopped_object, None
             
             return "STOP", 0, stopped_object, None
@@ -840,7 +848,7 @@ class RobotController:
             self.side_turns += 1
             self.side_turn_time = now
             if max(left, right) < SIDE_TURN or self.side_turns > MAX_SIDE_TURNS:
-                print("→ Too tight on both sides - REORIENT")
+                self.note("→ Too tight on both sides - REORIENT")
                 return "REORIENT", 0, None, None
             return "TURN", TURN_SPEED, seen, away
         
@@ -880,7 +888,7 @@ class RobotController:
         decision = self.decide_action(detections, distance, frame.shape, is_moving,
                                       floor_objects=floor_objects)
         if self.never_moves(frame, decision, now):
-            print("→ That person hasn't moved at all, so it's probably furniture")
+            self.note("→ That person hasn't moved at all, so it's probably furniture")
             self.ignore_people_until = now + IGNORE_TIME
             decision = ("SURVEY", 0, 'not a person', None)
         # This is repeated while the head moves, so never keep a one-time move
@@ -953,7 +961,7 @@ class RobotController:
                 head.people += 1
             if head.people >= 3:
                 # Turn toward them, the same way it looks for someone it lost
-                print(f"→ Person on the {head.side}")
+                self.note(f"→ Person on the {head.side}")
                 self.follow_offset = -1 if head.side == 'left' else 1
                 self.follow_time = now - PERSON_LOST_TIME
                 self.width_gaps = []
@@ -1029,10 +1037,10 @@ class RobotController:
                     return False
                 distance = self.sensor.get_distance()
                 if distance is None:
-                    print("→ No distance reading - stopping")
+                    self.note("→ No distance reading - stopping")
                     return False
                 if clearance is not None and distance < clearance:
-                    print(f"→ Blocked at {distance:.1f}cm - stopping early")
+                    self.note(f"→ Blocked at {distance:.1f}cm - stopping early")
                     return False
                 move(*speeds)
                 time.sleep(0.05)
@@ -1074,7 +1082,7 @@ class RobotController:
                     return
                 if self.sidesteps > 1:
                     break  # Don't slide back to where it came from
-            print("→ No room to sidestep")
+            self.note("→ No room to sidestep")
             self.sidesteps = MAX_SIDESTEPS
         finally:
             self.center_head()
@@ -1191,7 +1199,7 @@ class RobotController:
             else:
                 enough = max(SURVEY_OPEN, 0.7 * min(room[best], 200))
                 steps = self.turn_until(direction, 0, enough, 110)
-            print(f"→ Room from left to right: {', '.join(f'{d:.0f}' for d in room)}cm - turned "
+            self.note(f"→ Room from left to right: {', '.join(f'{d:.0f}' for d in room)}cm - turned "
                   f"{direction} {steps[-1][0] if steps else 0:.0f} degrees in {len(steps)} steps, "
                   f"now {steps[-1][1] if steps else 0:.0f}cm ahead")
         finally:
@@ -1202,7 +1210,7 @@ class RobotController:
             self.head.distances = {'left': (None, now), 'right': (None, now)}
             self.look_until = now + LOOK_TIME
             if self.spotted is not None:
-                print("→ Saw a person while looking around")
+                self.note("→ Saw a person while looking around")
                 self.follow_offset = self.spotted
                 self.follow_time = now
     
@@ -1219,7 +1227,7 @@ class RobotController:
         # part first, or it could go back and forth between two places forever
         goal = 0.75 * max(scores)
         done = self.turn_until(direction, random.uniform(0, 180), goal, 540)
-        print(f"→ Looked all around: {', '.join(f'{d:.0f}' for d in room)}cm - wanted "
+        self.note(f"→ Looked all around: {', '.join(f'{d:.0f}' for d in room)}cm - wanted "
               f"{goal:.0f}cm, now {done[-1][1] if done else 0:.0f}cm ahead")
     
     def scan_for_best_direction(self):
@@ -1286,7 +1294,7 @@ class RobotController:
         
         try:
             # Step 1: Back up (there is no rear sensor, so keep this short)
-            print("→ Backing up...")
+            self.note("→ Backing up...")
             if not self.move_for(0.6, self.drive, -BACKUP_SPEED, -BACKUP_SPEED):
                 return
             time.sleep(0.2)
@@ -1295,7 +1303,7 @@ class RobotController:
             best_direction = self.scan_for_best_direction()
             
             # Step 3: Strafe, with the sensor turned toward that side
-            print(f"→ STRAFING {best_direction.upper()}...")
+            self.note(f"→ STRAFING {best_direction.upper()}...")
             left = best_direction == 'left'
             self.move_servo_gradually(self.servo_left if left else self.servo_right)
             time.sleep(0.4)
@@ -1309,7 +1317,7 @@ class RobotController:
                 return
             
             # Step 4: Move forward
-            print("→ Moving forward...")
+            self.note("→ Moving forward...")
             if self.move_for(0.6, self.drive, CRUISE_SPEED, CRUISE_SPEED, clearance=SAFE_DISTANCE):
                 print("✓ Navigation complete!\n")
         finally:
@@ -1363,6 +1371,14 @@ class RobotController:
         else:  # AVOID, CONTINUE, PASS
             self.drive(speed, speed)
 
+    def log_details(self, floor_objects):
+        """The same numbers as follow_details, for the drive log"""
+        details = {'floor_ft': ' '.join(str(feet(t['distance'])) for t in floor_objects[:2])}
+        if self.person_seen is not None:
+            details.update(person_ft=feet(self.person_gap), person_near='yes' if self.near else 'no',
+                           person_reach=f"{np.median(self.person_bottoms):.2f}")
+        return details
+    
     def follow_details(self, floor_objects):
         """Extra numbers for the printed lines, to see why it did something"""
         if self.person_seen is None:
@@ -1429,6 +1445,8 @@ class RobotController:
                     self.reset_state()
                     last_status = None
                     last_mode = mode
+                    if self.log:
+                        self.log.set_mode(mode)
                 if mode not in ('auto', 'explore'):
                     last_frame = None
                     distance = self.sensor.get_distance()
@@ -1437,6 +1455,8 @@ class RobotController:
                     else:
                         self.car.set_motor_model(0, 0, 0, 0)
                         text = "Stopped"
+                    if self.log:
+                        self.log.tick(self.car.moving)
                     dashboard.publish(frame, text=text, feet=distance and distance / 30.48)
                     continue
                 
@@ -1446,7 +1466,8 @@ class RobotController:
                     seconds += now - last_frame
                 last_frame = now
                 frames += 1
-                person_frames += self.find_person(detections, frame.shape[0]) is not None
+                sees_person = self.find_person(detections, frame.shape[0]) is not None
+                person_frames += sees_person
                 decision, distance, floor_objects = self.think(frame, detections, taken)
                 action, speed, detected_object, position = decision
                 
@@ -1471,6 +1492,11 @@ class RobotController:
                     print(f"{action}{holding_text(action, speed)}: {detected_object or 'nothing detected'}"
                           f"{where} - Distance: {shown}{self.follow_details(floor_objects)}")
                     last_status = status
+                    if self.log:
+                        self.log.action(action, detected_object, position if where else None,
+                                        distance_ft=feet(distance), **self.log_details(floor_objects))
+                if self.log:
+                    self.log.tick(self.car.moving or action in ONE_TIME, sees_person)
                 
                 # Draw detections
                 display_frame = self.draw_detections(frame.copy(), detections)
@@ -1501,6 +1527,8 @@ class RobotController:
             print("\nStopping robot...")
         finally:
             self.car.close()
+            if self.log:
+                self.log.close()
             self.sensor.close()
             self.camera.stop()
             if dashboard:
@@ -1520,9 +1548,10 @@ if __name__ == '__main__':
     signal.signal(signal.SIGHUP, stop)
     
     controller = RobotController()
+    controller.log = DriveLog()
     if '--dashboard' in sys.argv:
         from dashboard import Dashboard, PORT, home_address
-        dashboard = Dashboard(controller.car)
+        dashboard = Dashboard(controller.car, log=controller.log)
         print(f"\nOn your phone, open  http://{home_address()}:{PORT}")
         print(f"PIN: {dashboard.pin}\n")
         controller.run(dashboard)
