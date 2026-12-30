@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Robot</title>
+<style>
+  :root { --bg:#12161b; --panel:#1d242c; --line:#33404d; --text:#eef2f5; --dim:#9fb0bf; --on:#2f9e6e; --stop:#d92d3a; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  [hidden] { display:none !important; }
+  body { margin:0 auto; max-width:560px; padding:12px 12px calc(12px + env(safe-area-inset-bottom)); background:var(--bg); color:var(--text);
+         font:16px/1.4 system-ui,sans-serif; -webkit-user-select:none; user-select:none; }
+  button, input { font:inherit; color:inherit; border:1px solid var(--line); border-radius:12px; background:var(--panel); min-height:52px; }
+  button { cursor:pointer; touch-action:none; }
+  button:focus-visible, input:focus-visible { outline:3px solid #7cc4ff; outline-offset:2px; }
+  #login { display:grid; gap:12px; max-width:280px; margin:20vh auto 0; text-align:center; }
+  #login input { text-align:center; font-size:24px; letter-spacing:.3em; width:100%; -webkit-user-select:text; user-select:text; }
+  #error { color:#ff9aa2; min-height:1.4em; margin:0; }
+  #video { display:block; width:100%; aspect-ratio:4/3; background:#000; border-radius:12px; object-fit:contain; }
+  #info { display:flex; justify-content:space-between; gap:12px; margin:8px 2px; color:var(--dim); }
+  #info b { color:var(--text); font-weight:600; }
+  #stop { width:100%; min-height:76px; background:var(--stop); border-color:var(--stop); font-size:26px; font-weight:800; letter-spacing:.06em; }
+  #modes { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:8px 0; }
+  .on { background:var(--on); border-color:var(--on); font-weight:700; }
+  #pad { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
+  #pad button { min-height:68px; font-size:15px; }
+  #pad button.held { background:#2b6cb0; border-color:#2b6cb0; }
+  #pad:not(.ready) button { opacity:.4; }
+</style>
+</head>
+<body>
+<form id="login" hidden>
+  <h1>Robot</h1>
+  <label for="pin">Enter the PIN shown on the Pi</label>
+  <input id="pin" inputmode="numeric" autocomplete="off" maxlength="12" required>
+  <button class="on">Connect</button>
+  <p id="error" role="alert"></p>
+</form>
+<main id="app" hidden>
+  <img id="video" alt="Live view from the robot">
+  <div id="info"><span id="action" role="status">Connecting…</span><span>Ahead: <b id="distance">–</b></span></div>
+  <button id="stop">STOP</button>
+  <div id="modes">
+    <button data-mode="auto">Follow me</button>
+    <button data-mode="manual">Drive it</button>
+  </div>
+  <div id="pad">
+    <button data-move="turn_left">↺ Turn</button>
+    <button data-move="forward">▲ Forward</button>
+    <button data-move="turn_right">Turn ↻</button>
+    <button data-move="left">◀ Slide</button>
+    <button data-move="back">▼ Back</button>
+    <button data-move="right">Slide ▶</button>
+    <button id="fast" style="grid-column:1/-1;min-height:48px" aria-pressed="false">Speed: slow</button>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let mode = 'stopped', held = null, timer = null, fast = false, n = Date.now(), online = false;
+
+async function post(path, data) {
+  const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json','X-Robot':'1'}, body:JSON.stringify(data)});
+  if (r.status === 401 && path !== '/login') showLogin();
+  return r;
+}
+function showLogin() { release(); online = false; $('app').hidden = true; $('login').hidden = false; $('video').removeAttribute('src'); }
+function showApp() { $('login').hidden = true; $('app').hidden = false; if (!online) { online = true; $('video').src = '/video'; } }
+function showMode(m) {
+  mode = m;
+  document.querySelectorAll('[data-mode]').forEach(b => { b.classList.toggle('on', b.dataset.mode === m); b.setAttribute('aria-pressed', b.dataset.mode === m); });
+  $('pad').classList.toggle('ready', m === 'manual');
+}
+async function setMode(m) {
+  release();
+  try { if ((await post('/mode', {mode:m})).ok) showMode(m); }
+  catch { $('action').textContent = 'No connection! Use the power switch.'; }
+}
+function send() { post('/move', {move:held, fast, n:++n}).catch(() => {}); }
+function release() {
+  if (!held) return;
+  clearInterval(timer); held = null; send();
+  document.querySelectorAll('.held').forEach(b => b.classList.remove('held'));
+}
+document.querySelectorAll('[data-move]').forEach(b => {
+  b.addEventListener('pointerdown', e => {
+    e.preventDefault(); release();
+    if (mode !== 'manual') return;
+    b.setPointerCapture(e.pointerId);
+    held = b.dataset.move; b.classList.add('held'); send(); timer = setInterval(send, 120);
+  });
+  for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(t, release);
+  b.addEventListener('contextmenu', e => e.preventDefault());
+});
+$('stop').addEventListener('pointerdown', () => setMode('stopped'));
+$('stop').addEventListener('click', () => { if (mode !== 'stopped') setMode('stopped'); });
+document.querySelectorAll('[data-mode]').forEach(b => b.addEventListener('click', () => setMode(b.dataset.mode)));
+$('fast').addEventListener('click', () => { fast = !fast; $('fast').textContent = 'Speed: ' + (fast ? 'fast' : 'slow'); $('fast').setAttribute('aria-pressed', fast); });
+addEventListener('blur', release);
+document.addEventListener('visibilitychange', () => { if (document.hidden) release(); });
+$('login').addEventListener('submit', async e => {
+  e.preventDefault(); $('error').textContent = '';
+  try {
+    const r = await post('/login', {pin:$('pin').value});
+    if (r.ok) { $('pin').value = ''; poll(); } else $('error').textContent = (await r.json()).error;
+  } catch { $('error').textContent = "Can't reach the robot."; }
+});
+async function poll() {
+  try {
+    const r = await fetch('/status');
+    if (r.status === 401) return showLogin();
+    const s = await r.json();
+    showApp(); showMode(s.mode);
+    $('action').textContent = s.text || 'Ready';
+    $('distance').textContent = s.feet == null ? 'no reading' : s.feet >= 9.8 ? 'clear' : s.feet.toFixed(1) + ' ft';
+  } catch { $('action').textContent = 'No connection! Use the power switch.'; }
+}
+$('video').addEventListener('error', () => setTimeout(() => { if (online) $('video').src = '/video'; }, 1500));
+setInterval(() => { if (online && !document.hidden) poll(); }, 500);
+poll();
+</script>
+</body>
+</html>

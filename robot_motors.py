@@ -27,6 +27,7 @@ class Car(motor.Ordinary_Car):
         super().__init__()
         self._lock = threading.RLock()
         self._moving = False
+        self._halted = False
         self._last_command = time.monotonic()
         self._closed = threading.Event()
         self._watchdog = watchdog
@@ -37,10 +38,32 @@ class Car(motor.Ordinary_Car):
         duties = [MOTOR_DIRECTION * d for d in (duty1, duty2, duty3, duty4)]
         with self._lock:
             self._last_command = time.monotonic()
+            if self._halted:
+                duties = [0, 0, 0, 0]
             # Assume moving until a stop has been fully sent
             self._moving = True
             super().set_motor_model(*duties)
             self._moving = any(duties)
+
+    def halt(self):
+        """Stop now and ignore every command until release()"""
+        with self._lock:
+            self._halted = True
+            for attempt in range(5):
+                try:
+                    self.set_motor_model(0, 0, 0, 0)
+                    return
+                except OSError as e:
+                    print(f"[SAFETY] Stop failed, trying again: {e}")
+                    time.sleep(0.02)
+
+    def release(self):
+        with self._lock:
+            self._halted = False
+
+    @property
+    def halted(self):
+        return self._halted
 
     def _watch(self):
         while not self._closed.wait(0.05):

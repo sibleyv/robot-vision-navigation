@@ -62,6 +62,8 @@ BACKUP_SPEED = 1000
 VEER_SPEED = 1500        # Outer wheels
 VEER_INNER_SPEED = 850  # Inner wheels
 TURN_SPEED = 1500       # Turning on the spot
+MANUAL_SLOW = 900       # Driving from the dashboard
+MANUAL_FAST = 1300
 SLOW_DISTANCE = 120     # Closer than this (cm), drive in short bursts to go slower
 BURST_ON = 0.15         # Seconds driving, then seconds stopped, in each burst
 BURST_OFF = 0.12
@@ -82,6 +84,10 @@ SEARCH_TIME = 15.0      # Look around this long for a person who disappeared
 PERSON_LOST_TIME = 2.0  # Hold still this long if a nearby person drops out
 MEMORY_TIME = 2.0       # How long to remember an object that left the view
 MOTION_INTERVAL = 0.13  # Time between frames compared for motion
+
+def holding_text(action, speed):
+    return " (holding distance)" if action == "FOLLOW" and not speed else ""
+
 
 class ObjectDetector:
     def __init__(self, model_path='ssd_mobilenet_v3.tflite', 
@@ -644,6 +650,8 @@ class RobotController:
         end = time.monotonic() + duration
         try:
             while time.monotonic() < end:
+                if self.car.halted:
+                    return False
                 distance = self.sensor.get_distance()
                 if distance is None:
                     print("→ No distance reading - stopping")
@@ -825,18 +833,60 @@ class RobotController:
         
         return frame
     
-    def run(self):
+    def drive_manually(self, move, fast, distance):
+        """Do what the dashboard asks. Returns text to show on the phone"""
+        speed = MANUAL_FAST if fast else MANUAL_SLOW
+        if move is None:
+            self.car.set_motor_model(0, 0, 0, 0)
+            return "Ready to drive"
+        if move == 'forward' and (distance is None or distance < SAFE_DISTANCE):
+            self.car.set_motor_model(0, 0, 0, 0)
+            return "Too close to go forward" if distance else "No distance reading"
+        
+        if move in ('forward', 'back'):
+            self.drive(*[speed if move == 'forward' else -speed] * 2)
+        elif move in ('left', 'right'):
+            self.strafe(SIDESTEP_SPEED if move == 'right' else -SIDESTEP_SPEED)
+        else:
+            turn = speed if move == 'turn_right' else -speed
+            self.set_wheels(turn, turn, -turn, -turn)
+        return "Driving"
+    
+    def run(self, dashboard=None):
         """Main control loop"""
         print("Starting robot control system...")
-        print("Press 'q' to quit\n")
+        print("Press Ctrl+C to quit\n" if dashboard else "Press 'q' to quit\n")
+        last_mode = None
         last_status = None
         frames = person_frames = 0
-        started = time.monotonic()
+        seconds = 0.001  # Time spent driving itself, for the summary
+        last_frame = None
         
         try:
             while True:
                 frame = self.camera.capture_array()
+                
+                mode = dashboard.mode if dashboard else 'auto'
+                if mode != last_mode:
+                    self.reset_state()
+                    last_status = None
+                    last_mode = mode
+                if mode != 'auto':
+                    last_frame = None
+                    distance = self.sensor.get_distance()
+                    if mode == 'manual':
+                        text = self.drive_manually(*dashboard.current_move(), distance)
+                    else:
+                        self.car.set_motor_model(0, 0, 0, 0)
+                        text = "Stopped"
+                    dashboard.publish(frame, text=text, feet=distance and distance / 30.48)
+                    continue
+                
                 detections = self.detector.detect(frame)
+                now = time.monotonic()
+                if last_frame is not None:
+                    seconds += now - last_frame
+                last_frame = now
                 frames += 1
                 person_frames += self.find_person(detections, frame.shape[0]) is not None
                 floor_objects = self.floor.find(frame)
@@ -863,8 +913,7 @@ class RobotController:
                 status = (action, detected_object, speed != 0)
                 if status != last_status:
                     where = f", going {position}" if action in ("VEER", "TURN", "SIDESTEP") else ""
-                    holding = " (holding distance)" if action == "FOLLOW" and not speed else ""
-                    print(f"{action}{holding}: {detected_object or 'nothing detected'}"
+                    print(f"{action}{holding_text(action, speed)}: {detected_object or 'nothing detected'}"
                           f"{where} - Distance: {shown}")
                     last_status = status
                 
@@ -879,6 +928,13 @@ class RobotController:
                 cv2.putText(display_frame, f"Action: {action}", 
                            (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
                 
+                if dashboard:
+                    text = f"{action.replace('_', ' ').capitalize()}{holding_text(action, speed)}"
+                    if detected_object:
+                        text += f": {detected_object}"
+                    dashboard.publish(display_frame, text=text, feet=distance and distance / 30.48)
+                    continue
+                
                 cv2.imshow('Robot View', display_frame)
                 
                 if cv2.waitKey(1) & 0xFF == ord('q'):
@@ -890,8 +946,10 @@ class RobotController:
             self.car.close()
             self.sensor.close()
             self.camera.stop()
-            cv2.destroyAllWindows()
-            seconds = time.monotonic() - started
+            if dashboard:
+                dashboard.close()
+            else:
+                cv2.destroyAllWindows()
             print(f"Ran {seconds:.0f}s at {frames / seconds:.1f} frames per second, "
                   f"person in view {100 * person_frames / max(1, frames):.0f}% of the time")
             print("Robot stopped successfully")
@@ -905,4 +963,11 @@ if __name__ == '__main__':
     signal.signal(signal.SIGHUP, stop)
     
     controller = RobotController()
-    controller.run()
+    if '--dashboard' in sys.argv:
+        from dashboard import Dashboard, PORT, home_address
+        dashboard = Dashboard(controller.car)
+        print(f"\nOn your phone, open  http://{home_address()}:{PORT}")
+        print(f"PIN: {dashboard.pin}\n")
+        controller.run(dashboard)
+    else:
+        controller.run()

@@ -124,6 +124,23 @@ The robot will:
 
 Press `Ctrl+C` or `q` to stop.
 
+### Phone Dashboard
+
+Live video, a stop button, and manual driving from a phone on the same Wi-Fi. It doesn't need the Pi's desktop, so it also works over SSH:
+
+```bash
+source venv/bin/activate
+python3 robot_detector.py --dashboard
+```
+
+Open the address it prints on your phone and enter the PIN. The robot stays still until you tap **Follow me** or **Drive it**.
+
+- **STOP** works even if the rest of the program is busy or frozen, as long as the phone is connected
+- When driving, the robot stops if you let go or the phone loses its connection. In **Follow me**, it keeps going without the phone
+- Driving forward is blocked within 30cm of an obstacle. Sideways and backward aren't checked
+- The PIN is saved in `~/.config/robot-dashboard/pin`. Delete that file to get a new one
+- The connection isn't encrypted. Use it only on your home network, and never forward its port to the internet
+
 ### Calibration (Optional)
 
 If your robot drifts when moving forward:
@@ -290,6 +307,8 @@ if 'cup' in obj_class:
 ```
 robot-vision-navigation/
 ├── robot_detector.py          # Main navigation system
+├── dashboard.py               # Phone dashboard: web server
+├── dashboard.html             # Phone dashboard: page
 ├── robot_motors.py            # Motor direction setting and watchdog
 ├── distance_sensor.py         # Distance sensor with dropout detection
 ├── floor_check.py             # Finds unrecognized things on the floor
@@ -308,8 +327,6 @@ Contributions are welcome! Areas for improvement:
 - [ ] Implement SLAM for mapping
 - [ ] Add obstacle memory/avoidance history
 - [ ] Improve small object detection reliability
-- [ ] Add remote control override
-- [ ] Create web dashboard for monitoring
 
 ## License
 
