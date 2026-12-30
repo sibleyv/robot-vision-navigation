@@ -133,10 +133,14 @@ source venv/bin/activate
 python3 robot_detector.py --dashboard
 ```
 
-Open the address it prints on your phone and enter the PIN. The robot stays still until you tap **Follow me** or **Drive it**.
+Open the address it prints on your phone and enter the PIN. The robot stays still until you tap a mode:
+
+- **Follow me**: follows a person. If it loses them, it looks around, then drives around until it finds them
+- **Explore**: wanders around and avoids people instead of following them
+- **Drive it**: you drive it with the buttons
 
 - **STOP** works even if the rest of the program is busy or frozen, as long as the phone is connected
-- When driving, the robot stops if you let go or the phone loses its connection. In **Follow me**, it keeps going without the phone
+- When driving, the robot stops if you let go or the phone loses its connection. In **Follow me** and **Explore**, it keeps going without the phone
 - Driving forward is blocked within 30cm of an obstacle. Sideways and backward aren't checked
 - The PIN is saved in `~/.config/robot-dashboard/pin`. Delete that file to get a new one
 - The connection isn't encrypted. Use it only on your home network, and never forward its port to the internet
@@ -170,22 +174,24 @@ The robot uses a hierarchical decision system:
    └─ Wait 2.6 seconds → REORIENT
 
 3. SOMETHING ON THE FLOOR IN THE WAY (< 60cm, recognized or not)
-   └─ SIDESTEP until the way is clear, then PASS straight by it
+   ├─ Following someone → Check that side for room, SIDESTEP, then PASS straight by it
+   └─ Exploring → Turn away in small steps, or SURVEY (see 6) after 4 of them
 
 4. PERSON
    ├─ In view, farther than 45cm → FOLLOW, steering toward them
    ├─ In view, closer than 45cm → Hold still, turning in small steps to face them
+   ├─ Hasn't moved at all for 12 seconds → Probably furniture: SURVEY and move on
    ├─ Might be a person → LOOK (hold still) for up to 1.5 seconds
-   └─ Lost → Wait 2 seconds, then turn and look around for up to 15 seconds
+   └─ Lost → Wait 2 seconds, then turn and look around for up to 8 seconds, then explore to find them
 
 5. STOPPED (< 30cm from something)
    ├─ Small object → Wait 0.4 seconds → NAVIGATE_AROUND (strafe)
    ├─ Large or unknown object → Wait 1 second → REORIENT
    └─ Person seen a moment ago → Wait 3 seconds → REORIENT
 
-6. TOO CLOSE TO DRIVE PAST (< 50cm, even if the camera sees nothing)
-   └─ LOOK first, then TURN in small steps until there is 65cm of room,
-      or REORIENT after 10 steps
+6. SOMETHING AHEAD (< 65cm, even if the camera sees nothing)
+   └─ LOOK first, then SURVEY: look around with the distance sensor and turn
+      toward the most room, or turn around if there isn't any
       (small objects are left for NAVIGATE_AROUND)
 
 7. OBSTACLE IN PATH AND NEARBY (about 1m or less)
@@ -194,8 +200,14 @@ The robot uses a hierarchical decision system:
 8. CAT OR DOG IN VIEW
    └─ AVOID (back away)
 
-9. CLEAR PATH
-   └─ CONTINUE forward
+9. SOMETHING BESIDE THE PATH (seen by looking left and right while exploring)
+   ├─ Much more room on one side, and something coming up ahead → VEER that way
+   ├─ Closer than 45cm on one side → VEER away
+   ├─ Closer than 25cm on one side → TURN away
+   └─ Closer than 25cm on both sides → REORIENT
+
+10. CLEAR PATH
+   └─ Look both ways after starting or turning, then CONTINUE forward
 ```
 
 ### Object Classification
@@ -218,11 +230,16 @@ The robot uses a hierarchical decision system:
 4. Move forward 0.6 seconds, stopping early if something is within 30cm
 5. Continue exploring
 
+**SURVEY (Finding Open Space)**
+1. Measure the distance in 5 directions, from 45° left to 45° right
+2. Turn toward the direction with the most room
+   in small steps, stopping when the open space is really ahead
+3. Turn around instead if nothing has 70cm of room
+4. If it has hardly driven since the last SURVEY, turn in a full circle and take the best way out
+
 **REORIENT (Full Recovery)**
-1. Scan left and right
-2. Back up 0.8 seconds (there is no rear sensor)
-3. Turn 90° toward clearer side
-4. Continue exploring
+1. Back up 0.5 seconds (there is no rear sensor)
+2. SURVEY, then continue exploring
 
 ## Performance
 
@@ -312,6 +329,7 @@ robot-vision-navigation/
 ├── robot_motors.py            # Motor direction setting and watchdog
 ├── distance_sensor.py         # Distance sensor with dropout detection
 ├── floor_check.py             # Finds unrecognized things on the floor
+├── head_sweep.py              # Looks left and right while exploring
 ├── wheel_test.py              # Finds the lowest power that turns each wheel
 ├── ssd_mobilenet_v3.tflite   # Object detection model
 ├── coco_labels.txt            # Object class labels

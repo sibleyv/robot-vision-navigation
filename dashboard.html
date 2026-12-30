@@ -20,7 +20,7 @@
   #info { display:flex; justify-content:space-between; gap:12px; margin:8px 2px; color:var(--dim); }
   #info b { color:var(--text); font-weight:600; }
   #stop { width:100%; min-height:76px; background:var(--stop); border-color:var(--stop); font-size:26px; font-weight:800; letter-spacing:.06em; }
-  #modes { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin:8px 0; }
+  #modes { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin:8px 0; }
   .on { background:var(--on); border-color:var(--on); font-weight:700; }
   #pad { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
   #pad button { min-height:68px; font-size:15px; }
@@ -42,6 +42,7 @@
   <button id="stop">STOP</button>
   <div id="modes">
     <button data-mode="auto">Follow me</button>
+    <button data-mode="explore">Explore</button>
     <button data-mode="manual">Drive it</button>
   </div>
   <div id="pad">

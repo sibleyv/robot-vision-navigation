@@ -28,7 +28,7 @@ LOCKOUT = 60
 COMMAND_LIFETIME = 0.4   # Manual driving stops if the phone goes quiet this long
 VIDEO_FPS = 10
 MAX_VIEWERS = 4
-MODES = ('stopped', 'auto', 'manual')
+MODES = ('stopped', 'auto', 'explore', 'manual')  # auto = follow me
 MOVES = ('forward', 'back', 'left', 'right', 'turn_left', 'turn_right')
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dashboard.html')
 

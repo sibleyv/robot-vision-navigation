@@ -22,6 +22,7 @@ FOCAL = 0.95            # Focal length / picture width, for sideways distances
 MAX_DISTANCE = 90       # Ignore things farther away than this (cm)
 MIN_TEXTURE = 2.5       # Wood floor measures about 0.6, reflections 2 to 3
 CORE_TEXTURE = 4.0      # A real object has some part at least this bumpy
+SOLID_TEXTURE = 3.5     # Reflections below an object measure up to 3.3, objects more
 TEXTURE_RATIO = 3.0     # On bumpier floors, this many times the floor's texture
 COLOR_DIFFERENCE = 24
 BRIGHTNESS = 105        # Texture is measured as if the floor were this bright
@@ -81,6 +82,14 @@ class FloorCheck:
         count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
         for i in range(1, count):
             x, y, w, h, area = stats[i]
+            # A shiny floor shows a faint reflection below things, which would
+            # make them look closer. End the object where it stops being solid.
+            part = labels[y:y + h, x:x + w] == i
+            solid = (texture[y:y + h, x:x + w] > SOLID_TEXTURE * scale) | colored[y:y + h, x:x + w]
+            solid_rows = np.flatnonzero((solid & part).sum(axis=1) >= max(2, 0.05 * w))
+            if len(solid_rows) == 0:
+                continue
+            h = int(solid_rows[-1]) + 1
             bottom = (y + h + SKIP) / HEIGHT
             distance = ROW_CM / max(0.01, bottom - HORIZON)
             if distance > MAX_DISTANCE or area < 60 or h < 6:
