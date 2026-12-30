@@ -64,6 +64,12 @@ REACH_HORIZON = 0.54
 REACH_CM = 8.6
 REACH_NEAR = 0.70       # Lower than this: right in front of the robot
 REACH_FAR = 0.66        # Higher than this: not near, so anything close isn't them
+STILL_THERE = 15        # If the camera loses someone near, but the distance stays within
+                        # this, they're still there (cm)
+STILL_THERE_GAP = 1.0   # The sensor can miss legs for this long (seconds)
+STILL_THERE_TIME = 20.0 # Search anyway after this long without seeing them
+FAR_TIME = 2.0          # Someone near has to look far away this long to count as far
+EDGE_DISTANCE = 33      # Things this close touch the bottom of the picture (cm)
 SIGHTING_TIME = 0.8     # Judge a person's distance from this long (seconds)
 FRESH_TIME = 0.3        # Only go around things if the person was seen this recently
 ROLL_RATE = 35          # About how fast it drives slowly (cm per second)
@@ -328,6 +334,10 @@ class RobotController:
         self.person_gap = 0
         self.person_bottoms = []
         self.person_box = None
+        self.near_distance = None     # Distance sensor reading when they were near
+        self.still_there_time = 0
+        self.near_time = 0
+        self.floor_ahead_time = 0
         self.still_picture = None     # To notice "people" who never move
         self.still_since = 0
         self.still_checked = 0
@@ -516,6 +526,27 @@ class RobotController:
         self.floor_history = []
         return "SIDESTEP", SIDESTEP_SPEED, 'object on the floor', self.sidestep_direction
     
+    def still_there(self, distance, now):
+        """Does the distance sensor still see the person who was near?"""
+        if (self.near_distance is not None and distance < NEAR_PERSON
+                and self.near_distance < NEAR_PERSON
+                and distance - self.near_distance < STILL_THERE):
+            self.still_there_time = now
+        return now - self.still_there_time < STILL_THERE_GAP
+    
+    def real_floor_objects(self, floor_objects, distance, now):
+        """Drop things at the very bottom of the picture that came from nowhere.
+        
+        A real object is seen farther away first, or by the distance sensor.
+        Rugs and patterned floors show up there out of nothing.
+        """
+        if any(EDGE_DISTANCE <= thing['distance'] <= 75 and not thing['wide']
+               and abs(thing['left'] + thing['right']) / 2 < 30 for thing in floor_objects):
+            self.floor_ahead_time = now
+        if now - self.floor_ahead_time < 3 or distance < FOLLOW_DISTANCE:
+            return floor_objects
+        return [thing for thing in floor_objects if thing['distance'] >= EDGE_DISTANCE]
+    
     def judge_person(self):
         """Return how far away the person looks (cm), and whether they're near"""
         width_gap = float(np.median(self.width_gaps))
@@ -583,6 +614,7 @@ class RobotController:
             self.stuck_since = None
             return "STOP", 0, "no distance reading", None
         
+        floor_objects = self.real_floor_objects(floor_objects, distance, now)
         person = self.find_person(detections, frame_height)
         # Drop posters and other "people" who aren't on the floor
         detections = [d for d in detections if d['class'] != 'person'] + ([person] if person else [])
@@ -627,7 +659,15 @@ class RobotController:
             self.width_gaps = [sight[1] for sight in self.sightings]
             self.person_bottoms = [sight[2] for sight in self.sightings]
             self.person_seen = now
-            self.person_gap, self.near = self.judge_person()
+            self.person_gap, near = self.judge_person()
+            if near:
+                self.near_time = now
+                self.near_distance = distance
+            elif self.near and self.still_there(distance, now) and now - self.near_time < FAR_TIME:
+                # One odd look at someone it's right in front of doesn't count
+                near = True
+                self.person_gap = min(self.person_gap, distance)
+            self.near = near
         since_seen = float('inf') if self.person_seen is None else now - self.person_seen
         near_person = (following or confirmed) and since_seen < NEAR_PERSON_TIME and self.near
         if following and now < self.pass_until:
@@ -711,6 +751,12 @@ class RobotController:
             speed = 0 if self.holding else self.follow_speed(min(distance, self.follow_gap))
             if speed and lost_for < FOLLOW_LOST_TIME:
                 return "FOLLOW", speed, 'person', self.follow_offset
+            if self.near and since_seen < STILL_THERE_TIME and self.still_there(distance, now):
+                # Up close the camera only sees legs and often loses them, but
+                # something is still right there. Search once it's gone.
+                self.holding = True
+                self.follow_time = now - FOLLOW_LOST_TIME
+                return "LOOK", 0, 'lost the person', None
             if lost_for < PERSON_LOST_TIME or (looking and lost_for < SEARCH_TIME):
                 return "LOOK", 0, 'lost the person', None
             if lost_for < SEARCH_TIME:
