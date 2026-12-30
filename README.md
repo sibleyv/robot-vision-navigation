@@ -48,13 +48,19 @@ Watch the robot autonomously navigate through obstacles:
 ### System Requirements
 ```bash
 sudo apt-get update
-sudo apt-get install python3-opencv libatlas-base-dev
+sudo apt-get install python3-picamera2 python3-venv i2c-tools
 ```
 
-### Python Packages
+### Enable I2C
+The motor and servo board needs I2C, which is off on a fresh Raspberry Pi OS install:
 ```bash
-pip install tflite-runtime opencv-python numpy picamera2
+sudo raspi-config nonint do_i2c 0   # 0 means "on"
+sudo reboot
 ```
+After the reboot, turn on the car and run `i2cdetect -y 1`. Address `40` (the motor and servo board) should be listed.
+
+### Python Packages
+These are installed from `requirements.txt` in the installation steps below. The project uses `ai-edge-litert`, the successor to `tflite-runtime`, which has no build for Python 3.13.
 
 ### Freenove 4WD Kit Code
 ```bash
@@ -88,12 +94,16 @@ unzip coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip
 mv detect.tflite ssd_mobilenet_v3.tflite
 ```
 
-5. **Create COCO labels file**
-```bash
-wget https://raw.githubusercontent.com/amikelive/coco-labels/master/coco-labels-paper.txt -O coco_labels.txt
-```
+The COCO labels file (`coco_labels.txt`) is already included. Don't swap it for an 80-name COCO list: this model's IDs follow the longer original list, so objects would get the wrong names.
 
 ## Usage
+
+### Before You Start
+
+- Turn on **both** switches on the car board: the **Power Switch (S1)** and the **Load Switch (S2)**. With the Load Switch off, the distance sensor and camera servo don't work.
+- For a first run, prop the robot up with its wheels off the ground. It starts driving on its own.
+- Run it from the Pi's desktop (monitor or VNC), because it opens a video window.
+- On the floor, use an open area away from stairs. The robot can't detect drop-offs, and it follows people.
 
 ### Running the Robot
 
@@ -180,7 +190,7 @@ The robot uses a hierarchical decision system:
 
 ## Performance
 
-- **Detection Rate**: 15-20 FPS on Raspberry Pi 4
+- **Detection Rate**: about 7-8 FPS on Raspberry Pi 4 (measured with detection and distance sensing)
 - **Obstacle Detection Range**: 30-300cm (ultrasonic + vision)
 - **Object Classes**: 80+ (COCO dataset)
 - **False Positive Reduction**: Multi-frame tracking requires 2+ consecutive detections
@@ -217,6 +227,16 @@ if 'cup' in obj_class:
 ```
 
 ## Troubleshooting
+
+**Program freezes at startup, or the camera doesn't turn**
+- Make sure the Load Switch (S2) is on
+- Check the distance sensor wiring: VCC-5V, Trig-TRIG, Echo-ECHO, Gnd-GND
+
+**"No such file or directory" for `/dev/i2c-1`**
+- Enable I2C (see Software Dependencies) and reboot
+
+**"Camera frontend has timed out"**
+- Shut down the Pi and reseat the camera ribbon cable at both ends
 
 **Robot veers to one side**
 - Adjust `forward_mults` calibration values
