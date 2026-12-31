@@ -10,7 +10,9 @@ It has three modes:
 
 ## Demo
 
-Demo video coming soon.
+https://github.com/user-attachments/assets/afa6ca31-feb6-4b2f-b5d0-9ed604aa9b88
+
+
 
 ## Features
 
