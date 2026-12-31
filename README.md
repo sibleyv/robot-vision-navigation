@@ -10,11 +10,9 @@ It has three modes:
 
 ## Demo
 
-Watch the robot navigate through obstacles on its own:
+Watch the robot follow, explore and avoid obstacles:
 
-[![Robot Navigation Demo](https://img.youtube.com/vi/Ccv-WGFXWGw/0.jpg)](https://www.youtube.com/shorts/Ccv-WGFXWGw)
-
-[View Demo on YouTube](https://www.youtube.com/shorts/Ccv-WGFXWGw)
+<!-- PUT THE VIDEO HERE: replace this line with the video -->
 
 ## Features
 
