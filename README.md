@@ -10,9 +10,7 @@ It has three modes:
 
 ## Demo
 
-Watch the robot follow, explore and avoid obstacles:
-
-<!-- PUT THE VIDEO HERE: replace this line with the video -->
+Demo video coming soon.
 
 ## Features
 
