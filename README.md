@@ -1,10 +1,16 @@
 # Autonomous Robot Navigation with Object Detection
 
-An intelligent autonomous navigation system for a Raspberry Pi-powered mecanum wheel robot that uses computer vision and machine learning to detect, avoid, and navigate around obstacles in real-time.
+A Raspberry Pi 4 robot car that follows a person, explores rooms on its own, and avoids obstacles, using a camera and an ultrasonic distance sensor. You control it from a phone, and everything runs on the Pi, with no cloud service.
+
+It has three modes:
+
+- **Follow me**: follows a person, goes around things in the way, and searches for them if it loses them
+- **Explore**: wanders around by itself, avoiding furniture, walls, people and pets
+- **Drive it**: you drive it with buttons while watching its camera
 
 ## Demo
 
-Watch the robot autonomously navigate through obstacles:
+Watch the robot navigate through obstacles on its own:
 
 [![Robot Navigation Demo](https://img.youtube.com/vi/Ccv-WGFXWGw/0.jpg)](https://www.youtube.com/shorts/Ccv-WGFXWGw)
 
@@ -12,41 +18,45 @@ Watch the robot autonomously navigate through obstacles:
 
 ## Features
 
-### Intelligent Navigation Behaviors
-- **Dynamic Obstacle Avoidance**: Smoothly veers around objects while maintaining forward momentum
-- **Smart Strafing**: Uses mecanum wheels to sidestep small obstacles and drive past them, including while following a person
-- **Adaptive Reorientation**: Full backup-and-turn maneuver for large obstacles (furniture, walls)
-- **Vision-Guided Decisions**: Scans left and right to choose the clearest path when stuck
+### Following a Person
+- Steers toward the person and stops about 45cm away
+- Sidesteps things on the floor, then carries on following
+- When it loses someone, drives to where it last saw them, looks for the opening if a wall is in the way, then searches from there
+- Moves on if the "person" never moves, since furniture sometimes looks like one
 
-### Advanced Detection System
-- **Floor Check**: Spots things on the floor by their texture and color, even if the model doesn't recognize them (tested with dog toys on a wood floor)
-- **Reflection Check**: Ignores bright patches of light on the floor when the distance sensor sees past them
-- **Real-time Object Detection**: MobileNet SSD model detects 80+ object classes
-- **Multi-Frame Tracking**: Confirms objects across multiple frames to eliminate false positives
-- **Adaptive Confidence Thresholds**: Lower thresholds for small objects (bottles, cups) for better detection
-- **Object Persistence Memory**: Remembers recently detected objects for 2 seconds after they leave the view
+### Avoiding Obstacles
+- **Object detection**: a MobileNet SSD model recognizes 80 kinds of everyday objects
+- **Floor check**: spots things on the floor by their texture and color, even if the model doesn't recognize them (tested with dog toys on a wood floor)
+- **Reflection check**: ignores most bright patches of light on the floor, when the distance sensor sees past them
+- **Different moves for different objects**: curves around things early, sidesteps small ones using the mecanum wheels, and backs up and turns away from furniture and walls
+- **Looking around**: turns the camera and distance sensor left and right to find the most open way
+- **Pets**: backs away from cats and dogs
 
-### Safety Features
-- **Ultrasonic Distance Sensing**: Stops within 30cm of obstacles
-- **Motor Watchdog**: Stops the wheels if the program hangs for 0.7 seconds
-- **Sensor Check**: Won't start without a distance reading, and stops if readings drop out
-- **Motion Detection**: Detects when robot is stuck (wheels spinning but not moving) and triggers recovery
-- **Multi-Modal Sensor Fusion**: Combines camera vision with ultrasonic data for robust obstacle detection
+### Phone Dashboard
+- Live video, mode buttons, manual driving and a STOP button, protected by a PIN
+- Shows the latest drives, with a spreadsheet file to download
 
-### Special Behaviors
-- **Person Following**: Steers toward a person and holds about 45cm away
-- **Following Around Corners**: Drives to where it last saw the person, looks for the opening if a wall is in the way, then searches from there
-- **Pet Avoidance**: Backs away from detected cats and dogs
-- **Size-Based Logic**: Treats small objects differently than large furniture/walls
+### Safety
+- Stops when something is within 30cm ahead
+- Stops the wheels if the program hangs for 0.7 seconds
+- Won't start without a distance reading, and stops if the readings drop out
+- Notices when it's stuck and backs out
+
+### Known Limits
+- It can't detect stairs or other drop-offs
+- There is no rear sensor, so it backs up only briefly and without looking
+- It doesn't build a map or remember rooms
+- Rugs, narrow reflections and door frames can cause unnecessary sidesteps
+- Furniture and posters are sometimes mistaken for people
 
 ## Hardware Requirements
 
 - **Raspberry Pi 4** (4GB+ RAM recommended)
-- **Raspberry Pi Camera Module** (OV5647 or compatible)
-- **Ultrasonic Distance Sensor** (HC-SR04 or compatible)
-- **Freenove 4WD Smart Car Kit** with mecanum wheels
-- **PCA9685 PWM Motor Driver**
-- **Servo Motor** for camera pan/tilt
+- **Freenove 4WD Smart Car Kit** with mecanum wheels. The code uses these parts of the car:
+  - Camera (OV5647)
+  - Ultrasonic distance sensor (HC-SR04)
+  - PCA9685 motor and servo board
+  - Two servos that turn and tilt the camera and distance sensor
 
 ## Software Dependencies
 
@@ -72,6 +82,7 @@ These are installed from `requirements.txt` in the installation steps below. The
 cd ~
 git clone https://github.com/Freenove/Freenove_4WD_Smart_Car_Kit_for_Raspberry_Pi.git
 ```
+The path to this code is written into `robot_detector.py`, `robot_motors.py` and `mecanum_calibration.py` as `/home/vince/...`. Change it to your own home folder in all three.
 
 ## Installation
 
@@ -98,6 +109,7 @@ wget https://storage.googleapis.com/download.tensorflow.org/models/tflite/coco_s
 unzip coco_ssd_mobilenet_v1_1.0_quant_2018_06_29.zip
 mv detect.tflite ssd_mobilenet_v3.tflite
 ```
+The model is MobileNet SSD **v1**. The code expects the `v3` file name.
 
 The COCO labels file (`coco_labels.txt`) is already included. Don't swap it for an 80-name COCO list: this model's IDs follow the longer original list, so objects would get the wrong names.
 
@@ -106,45 +118,38 @@ The COCO labels file (`coco_labels.txt`) is already included. Don't swap it for 
 ### Before You Start
 
 - Turn on **both** switches on the car board: the **Power Switch (S1)** and the **Load Switch (S2)**. With the Load Switch off, the distance sensor and camera servo don't work.
-- For a first run, prop the robot up with its wheels off the ground. It starts driving on its own.
-- Run it from the Pi's desktop (monitor or VNC), because it opens a video window.
+- For a first run, prop the robot up with its wheels off the ground.
 - On the floor, use an open area away from stairs. The robot can't detect drop-offs, and it follows people.
 
-### Running the Robot
+### Running with the Phone Dashboard
 
-```bash
-source venv/bin/activate
-python3 robot_detector.py
-```
-
-The robot will:
-1. Initialize camera and sensors
-2. Begin autonomous exploration
-3. Detect and navigate around obstacles
-4. Follow persons and avoid pets
-5. Automatically recover when stuck
-
-Press `Ctrl+C` or `q` to stop.
-
-### Phone Dashboard
-
-Live video, a stop button, and manual driving from a phone on the same Wi-Fi. It doesn't need the Pi's desktop, so it also works over SSH:
+This is the main way to use the robot. It works over SSH, without a monitor on the Pi:
 
 ```bash
 source venv/bin/activate
 python3 robot_detector.py --dashboard
 ```
 
-Open the address it prints on your phone and enter the PIN. The robot stays still until you tap a mode:
-
-- **Follow me**: follows a person. If it loses them, it looks around, then drives around until it finds them
-- **Explore**: wanders around and avoids people instead of following them
-- **Drive it**: you drive it with the buttons
+Open the address it prints on a phone or laptop on the same Wi-Fi and enter the PIN. The robot stays still until you tap **Follow me**, **Explore** or **Drive it**.
 
 - **STOP** works even if the rest of the program is busy or frozen, as long as the phone is connected
-- When driving, the robot stops if you let go or the phone loses its connection. In **Follow me** and **Explore**, it keeps going without the phone
-- Driving forward is blocked within 30cm of an obstacle. Sideways and backward aren't checked
+- In **Drive it**, the robot stops if you let go or the phone loses its connection. In **Follow me** and **Explore**, it keeps going without the phone
+- In **Drive it**, driving forward is blocked within 30cm of an obstacle. Sideways and backward aren't checked
 - The PIN is saved in `~/.config/robot-dashboard/pin`. Delete that file to get a new one
+- The connection isn't encrypted. Use it only on your home network, and never forward its port to the internet
+
+Press `Ctrl+C` in the terminal to quit.
+
+### Running without the Dashboard
+
+Run this from the Pi's desktop (monitor or VNC), because it opens a video window. **The robot starts driving right away**, following people and exploring when it doesn't see any:
+
+```bash
+source venv/bin/activate
+python3 robot_detector.py
+```
+
+Press `Ctrl+C` or `q` to stop.
 
 ### Drive Log
 
@@ -154,7 +159,6 @@ Drives are saved in `~/robot-logs` as CSV files, which open in Excel or Google S
 - `details-*.csv`: every decision. The oldest are deleted when they reach 20 MB in total
 
 Pictures of the things on the floor it moved away from are kept in the `avoided` folder there (latest 200), to check for false alarms.
-- The connection isn't encrypted. Use it only on your home network, and never forward its port to the internet
 
 ### Calibration (Optional)
 
@@ -257,11 +261,9 @@ The robot uses a hierarchical decision system:
 
 ## Performance
 
-- **Detection Rate**: about 10 FPS on Raspberry Pi 4 while following a person, with the video window open
-- **Obstacle Detection Range**: 30-300cm (ultrasonic + vision)
-- **Object Classes**: 80+ (COCO dataset)
-- **False Positive Reduction**: Multi-frame tracking requires 3 of the last 5 frames
-- **Recovery Time**: ~3-5 seconds for navigation around obstacles
+- **Speed**: about 10 camera frames per second on a Raspberry Pi 4 while following a person, with the video window open
+- **Following**: in the latest test, a drive of about 3.5 minutes through an apartment, it lost the person 8 times and found them again all 8 times
+- **Fewer false alarms**: an object must appear in 3 of the last 5 frames to count
 
 ## Customization
 
@@ -272,12 +274,14 @@ Edit confidence thresholds in `robot_detector.py`:
 ```python
 # Lower = more sensitive (more false positives)
 # Higher = less sensitive (miss some objects)
-threshold = 0.35 if is_small else 0.5
+threshold = 0.35 if is_small else confidence_threshold  # 0.5 by default
 ```
+
+People have their own setting, `PERSON_CONFIDENCE`, at the top of the file.
 
 ### Changing Navigation Speeds
 
-Speeds, distances and wait times are constants at the top of `robot_detector.py`. 
+Speeds, distances and wait times are constants at the top of `robot_detector.py`.
 
 ### Adding Custom Behaviors
 
@@ -291,7 +295,7 @@ if 'cup' in obj_class:
 ## Troubleshooting
 
 **Sidesteps when nothing is there, or misses things on the floor**
-- Orange boxes in the video window show what the floor check sees
+- Orange boxes in the video show what the floor check sees
 - Raise `MIN_TEXTURE` in `floor_check.py` for false alarms, lower it for misses
 - Smooth objects close to the floor's color are hard for it to see
 
@@ -346,9 +350,11 @@ robot-vision-navigation/
 ├── floor_check.py             # Finds unrecognized things on the floor
 ├── head_sweep.py              # Looks left and right while exploring
 ├── wheel_test.py              # Finds the lowest power that turns each wheel
-├── ssd_mobilenet_v3.tflite   # Object detection model
+├── mecanum_calibration.py     # Tests wheel speeds for straight sidesteps
+├── ssd_mobilenet_v3.tflite    # Object detection model (you download this)
 ├── coco_labels.txt            # Object class labels
 ├── requirements.txt           # Python dependencies
+├── LICENSE                    # MIT License
 └── README.md                  # This file
 ```
 
@@ -360,6 +366,7 @@ Contributions are welcome! Areas for improvement:
 - [ ] Implement SLAM for mapping
 - [ ] Add obstacle memory/avoidance history
 - [ ] Improve small object detection reliability
+- [ ] Handle rugs and narrow reflections better
 
 ## License
 
@@ -371,5 +378,3 @@ This project is open source and available under the MIT License.
 - **TensorFlow** for the MobileNet SSD model
 - **COCO Dataset** for object detection training data
 - **Anthropic's Claude** for development assistance
-
----
